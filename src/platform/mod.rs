@@ -28,6 +28,10 @@ pub trait WindowBackend {
     /// Returns at once; `on_change` runs on a background thread.
     fn subscribe(&self, on_change: impl Fn(Vec<VaultWindow>) + Send + 'static);
 
+    /// Asks Obsidian to open a vault, by the name of its folder, and starts Obsidian if needed.
+    /// Returns at once; the window turns up later through `subscribe`, if it does.
+    fn launch_vault(&self, folder: &str) -> anyhow::Result<()>;
+
     /// The id of one of our own windows.
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId>;
 
@@ -103,6 +107,19 @@ pub fn title_without_app(title: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// The link that makes Obsidian open a vault.
+fn vault_link(folder: &str) -> String {
+    let mut link = "obsidian://open?vault=".to_owned();
+    for byte in folder.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            link.push(byte.into());
+        } else {
+            link.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    link
+}
+
 /// True for `Obsidian`, `Obsidian 1.15.1` and `Obsidian v1.5.3`.
 fn is_obsidian_segment(segment: &str) -> bool {
     let Some(after_name) = segment.trim().strip_prefix("Obsidian") else {
@@ -120,7 +137,19 @@ fn is_obsidian_segment(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::title_without_app;
+    use super::{title_without_app, vault_link};
+
+    #[test]
+    fn a_link_holds_any_folder_name() {
+        for (folder, expected) in [
+            ("Second_Brain", "Second_Brain"),
+            ("R&D 50% + more", "R%26D%2050%25%20%2B%20more"),
+            ("Küche", "K%C3%BCche"),
+        ] {
+            let link = format!("obsidian://open?vault={expected}");
+            assert_eq!(vault_link(folder), link);
+        }
+    }
 
     #[test]
     fn cuts_off_the_obsidian_ending() {

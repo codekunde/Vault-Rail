@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
@@ -31,16 +31,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE,
     PeekMessageW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
     SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WA_ACTIVE,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED,
-    WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    ShowWindowAsync, WA_ACTIVE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{BOOL, Owned, PWSTR};
+use windows::core::{BOOL, HSTRING, Owned, PWSTR, w};
 
-use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app};
+use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app, vault_link};
 
 const OBSIDIAN_EXE: &str = "Obsidian.exe";
 
@@ -124,6 +125,18 @@ impl WindowBackend for WindowsBackend {
         let (events, incoming) = channel();
         thread::spawn(move || forward_window_events(events));
         thread::spawn(move || watch_vault_windows(incoming, on_change));
+    }
+
+    fn launch_vault(&self, folder: &str) -> anyhow::Result<()> {
+        let link = HSTRING::from(vault_link(folder));
+        // SAFETY: both strings end with a zero and outlive the call.
+        let result = unsafe { ShellExecuteW(None, w!("open"), &link, None, None, SW_SHOWNORMAL) };
+        // An old call: it returns a number, and everything up to 32 is an error.
+        let code = result.0 as isize;
+        if code <= 32 {
+            bail!("Windows can't open obsidian:// links (error {code})");
+        }
+        Ok(())
     }
 
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId> {

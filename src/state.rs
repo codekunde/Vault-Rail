@@ -26,7 +26,7 @@ impl Status {
 pub struct Slot {
     pub name: String,
     /// The vault's folder name, which is what Obsidian itself puts in its window titles.
-    folder: String,
+    pub folder: String,
     /// The vault's main window. A note popped out of Obsidian is a window of its own.
     pub window: Option<WindowId>,
 }
