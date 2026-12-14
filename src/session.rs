@@ -1,28 +1,35 @@
 //! One small file, `session.lock`, that answers two questions at startup.
 //!
-//! Is a rail already running? Then the file is locked. Did the last run crash? Then the file is
-//! still there but unlocked: Windows drops a lock when its process ends, and a normal exit deletes
-//! the file. The file holds the id of the rail's window, so a crashed rail's strip can be removed.
+//! Is Vault Rail already running? Then the file is locked. Did the last run crash? Then the file
+//! is still there but unlocked: Windows drops a lock when its process ends, and a normal exit
+//! deletes the file. The file lists the attached vault windows and how they looked before, so the
+//! next start can give them back after a crash.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use crate::platform::WindowId;
+use serde::{Deserialize, Serialize};
+
+use crate::platform::{Original, WindowId};
 
 pub struct Session {
     path: PathBuf,
     /// Holds the lock for as long as the session lives.
     file: File,
-    pub after_crash: bool,
-    /// The window of the rail that crashed, if it got as far as opening one.
-    pub crashed_rail: Option<WindowId>,
+    /// The windows that a crashed run left attached. Empty after a normal exit.
+    pub left_behind: Vec<(WindowId, Original)>,
 }
 
-/// Starts the session, or gives `None` if another rail is running.
+/// The file's contents.
+#[derive(Default, Serialize, Deserialize)]
+struct Contents {
+    attached: Vec<(WindowId, Original)>,
+}
+
+/// Starts the session, or gives `None` if another copy is running.
 pub fn start(folder: &Path) -> io::Result<Option<Session>> {
     let path = folder.join("session.lock");
-    let after_crash = path.exists();
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -37,21 +44,25 @@ pub fn start(folder: &Path) -> io::Result<Option<Session>> {
 
     let mut text = Vec::new();
     file.read_to_end(&mut text)?;
-    let crashed_rail = String::from_utf8_lossy(&text).trim().parse().ok();
+    // A new file is empty. One that can't be read has nothing to give back either.
+    let contents: Contents = toml::from_slice(&text).unwrap_or_default();
     Ok(Some(Session {
         path,
         file,
-        after_crash,
-        crashed_rail: crashed_rail.map(WindowId),
+        left_behind: contents.attached,
     }))
 }
 
 impl Session {
-    /// Notes the rail's window for the next start, in case this run crashes.
-    pub fn record_rail(&mut self, rail: WindowId) -> io::Result<()> {
-        self.file.set_len(0)?;
+    /// Notes the attached windows for the next start, in case this run crashes.
+    pub fn record(&mut self, attached: &[(WindowId, Original)]) -> anyhow::Result<()> {
+        let text = toml::to_string(&Contents {
+            attached: attached.to_vec(),
+        })?;
         self.file.rewind()?;
-        write!(self.file, "{}", rail.0)
+        self.file.write_all(text.as_bytes())?;
+        self.file.set_len(text.len() as u64)?;
+        Ok(())
     }
 
     /// A normal exit. Without this call, the next start counts as "after a crash".
@@ -65,33 +76,48 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::start;
-    use crate::platform::WindowId;
+    use crate::platform::{Original, WindowId};
 
     #[test]
     fn tells_a_second_copy_a_crash_and_a_normal_exit_apart() {
         let folder =
             std::env::temp_dir().join(format!("vault-rail-test-{}-session", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
+        let window = |id, maximised| {
+            let original = Original {
+                style: 0x16CF_0000,
+                maximised,
+                place: [-1920, 360, 100, 900],
+            };
+            (WindowId(id), original)
+        };
 
         let mut first = start(&folder).unwrap().unwrap();
-        assert!(!first.after_crash);
-        assert_eq!(first.crashed_rail, None);
-        first.record_rail(WindowId(123456)).unwrap();
-        first.record_rail(WindowId(789)).unwrap();
+        assert_eq!(first.left_behind, []);
+        first
+            .record(&[window(123456, false), window(789, true)])
+            .unwrap();
+        first.record(&[window(789, true)]).unwrap(); // shorter than what was there
         assert!(start(&folder).unwrap().is_none(), "a second copy started");
 
         drop(first); // like a crash: the lock goes, the file stays
         let second = start(&folder).unwrap().unwrap();
-        assert!(second.after_crash);
-        assert_eq!(second.crashed_rail, Some(WindowId(789)));
+        assert_eq!(second.left_behind, [window(789, true)]);
 
         second.end();
         drop(second);
         let third = start(&folder).unwrap().unwrap();
-        assert!(!third.after_crash);
+        assert_eq!(third.left_behind, []);
 
         third.end();
         drop(third);
+
+        // The first version wrote only a number.
+        std::fs::write(folder.join("session.lock"), "123456").unwrap();
+        let fourth = start(&folder).unwrap().unwrap();
+        assert_eq!(fourth.left_behind, []);
+        fourth.end();
+        drop(fourth);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

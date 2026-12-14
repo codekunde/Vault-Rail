@@ -1,8 +1,9 @@
-//! Vault Rail: a slim rail that switches between Obsidian vault windows.
+//! Vault Rail: one window with a rail of Obsidian vaults on the left and the chosen vault beside it.
 //!
 //! This file starts the log, the config and the window; the UI is in `app.rs`.
 //!
-//! `--config <file>` uses another config file, for tests. The log is written beside the config.
+//! `--config <file>` uses another config file, for tests. The log and the window's place are
+//! written beside the config.
 
 // Release builds have no console window; debug builds keep it so messages are visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -29,7 +30,7 @@ fn main() -> anyhow::Result<()> {
         .context("the config path has no folder")?;
     fs::create_dir_all(folder)?;
     let Some(session) = session::start(folder)? else {
-        return Ok(()); // the rail is already on the screen
+        return Ok(()); // already running
     };
     start_logging(folder);
     let (config, notice) = config::load(&config_path);
@@ -37,14 +38,13 @@ fn main() -> anyhow::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Vault Rail")
-        .with_inner_size([config.rail.width, 640.0])
-        .with_position([0.0, 0.0])
-        .with_decorations(false)
-        .with_minimize_button(false) // a click on its taskbar button must not hide the rail
-        .with_resizable(false);
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([config.rail.width + 480.0, 400.0]);
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        // eframe saves the window's size and place here, and puts them back at the next start.
+        persistence_path: Some(folder.join("window.ron")),
         ..Default::default()
     };
 
@@ -52,12 +52,14 @@ fn main() -> anyhow::Result<()> {
         "Vault Rail",
         options,
         Box::new(|cc| {
-            Ok(Box::new(app::VaultRailApp::new(
-                cc, config, notice, session,
-            )))
+            let app = app::VaultRailApp::new(cc, config, notice, session)?;
+            Ok(Box::new(app))
         }),
     )
-    .map_err(|error| anyhow!("could not open the window: {error}"))
+    .map_err(|error| {
+        tracing::error!("could not open the window: {error}");
+        anyhow!("could not open the window: {error}")
+    })
 }
 
 fn config_path() -> anyhow::Result<PathBuf> {

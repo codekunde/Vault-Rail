@@ -4,6 +4,7 @@
 //! has its own module, and only the one for the OS being built is compiled.
 
 use raw_window_handle::HasWindowHandle;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -16,8 +17,10 @@ mod windows;
 pub use windows::WindowsBackend as Backend;
 
 /// What the app needs from an operating system. Each milestone adds the calls it uses.
+///
+/// `host` is always our own window. Everything that takes it must run on the thread that made it.
 pub trait WindowBackend {
-    /// All Obsidian vault windows currently open, front to back.
+    /// All Obsidian vault windows currently open, front to back, hidden attached ones included.
     fn list_vault_windows(&self) -> Vec<VaultWindow>;
 
     /// Calls `on_change` with the full list once at the start, and again each time it changes.
@@ -28,25 +31,43 @@ pub trait WindowBackend {
     /// The id of one of our own windows.
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId>;
 
-    /// Reserves a strip at the left edge of the primary monitor and puts the rail in it, so
-    /// maximised windows stay beside the rail. `width` is in logical pixels.
-    fn reserve_rail_strip(&self, rail: WindowId, width: f32) -> anyhow::Result<()>;
+    /// Call once, before the first `show_only`: from then on the vault on show follows `host`.
+    /// `rail_width` is in logical pixels.
+    fn prepare_host(&self, host: WindowId, rail_width: f32) -> anyhow::Result<()>;
 
-    /// Gives the strip back. Harmless when there is none.
-    fn release_rail_strip(&self, rail: WindowId);
+    /// How a window looks now. Save it before `attach`, to be able to undo that.
+    fn original(&self, vault: WindowId) -> anyhow::Result<Original>;
 
-    /// Fills the space beside the rail with a window, restoring it first if needed.
-    fn snap(&self, window: WindowId) -> anyhow::Result<()>;
+    /// Makes a vault window part of ours: no frame, no taskbar button. It stays hidden until
+    /// `show_only`. After an error the window can be half attached, so call `detach`.
+    fn attach(&self, host: WindowId, vault: WindowId) -> anyhow::Result<()>;
 
-    /// Brings a window to the front, or flashes its taskbar button if the OS refuses.
-    fn focus(&self, window: WindowId);
+    /// Gives a window its frame, place and taskbar button back, and shows it.
+    fn detach(&self, vault: WindowId, original: &Original);
 
-    /// Minimises a window or brings it back to its earlier size.
-    fn set_minimised(&self, window: WindowId, minimised: bool);
+    /// `detach` for a window that a crashed run left behind. Does nothing if the window is gone or
+    /// needs no help.
+    fn rescue(&self, vault: WindowId, original: &Original);
+
+    /// Shows one attached vault in the space beside the rail and keeps it there; hides the others.
+    fn show_only(&self, host: WindowId, vault: Option<WindowId>) -> anyhow::Result<()>;
+
+    /// Puts the typing focus in the vault on show, if the user is in our window now.
+    fn focus_vault(&self, host: WindowId);
+
+    /// True if the window is not hidden.
+    fn is_visible(&self, window: WindowId) -> bool;
+
+    /// True if this is the window the user is working in.
+    fn is_foreground(&self, window: WindowId) -> bool;
+
+    /// Hides our window and asks the attached vaults to close, as their own close button would.
+    /// Waits a few seconds; a vault that is still open then is shown again, with its frame.
+    fn close_all(&self, host: WindowId, vaults: &[(WindowId, Original)]);
 }
 
 /// The OS's own number for a window (an `HWND` on Windows).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowId(pub isize);
 
 /// One open Obsidian window.
@@ -55,8 +76,21 @@ pub struct VaultWindow {
     pub id: WindowId,
     /// The title without Obsidian's own ending: `<note> - <vault>`, or `<vault>` with no note open.
     /// Both names can contain ` - `, so only the vault list can tell where the vault name starts.
+    /// Empty for an attached window whose title has no vault name, as while it reloads.
     pub title: String,
-    pub minimised: bool,
+    /// True for a note popped out of Obsidian. Only known before the window is attached.
+    pub pop_out: bool,
+    pub visible: bool,
+}
+
+/// What a vault window looked like before it was attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Original {
+    /// The OS's own number for the kind of frame (`GWL_STYLE` on Windows).
+    pub style: u32,
+    pub maximised: bool,
+    /// Left, top, right and bottom when not maximised.
+    pub place: [i32; 4],
 }
 
 /// Cuts ` - Obsidian 1.15.1` off a window title, or gives `None` if the title doesn't end that way.

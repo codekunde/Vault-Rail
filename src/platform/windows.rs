@@ -1,60 +1,89 @@
 //! The Win32 backend, and the only file allowed to contain `unsafe`.
 //!
 //! Each Win32 call sits in a small safe function, so the code above them stays ordinary Rust.
+//!
+//! A vault is "attached", not embedded: its window loses its frame and gets our window as its
+//! owner. Windows then keeps it above ours, minimises it with ours and gives it no taskbar button.
+//! Keeping it in the right place is our job, see `follow`.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Shell::{
-    ABE_LEFT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
-    DefSubclassProc, SHAppBarMessage, SetWindowSubclass,
-};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FLASHW_TIMERNOFG,
-    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetMessageW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindowVisible,
-    IsZoomed, MSG, OBJID_WINDOW, PostMessageW, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_RESTORE,
-    SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-    WM_DPICHANGED,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
+    GA_ROOTOWNER, GW_OWNER, GWL_STYLE, GWLP_HWNDPARENT, GetAncestor, GetClientRect,
+    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+    SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WA_ACTIVE,
+    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED,
+    WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, Owned, PWSTR};
 
-use super::{VaultWindow, WindowBackend, WindowId, title_without_app};
+use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app};
 
 const OBSIDIAN_EXE: &str = "Obsidian.exe";
 
 /// Events come in bursts (create, show, several renames); wait this long, then look once.
 const SETTLE_TIME: Duration = Duration::from_millis(50);
 
-/// The events to listen for, as (first, last) ranges.
-const WATCHED_EVENTS: [(u32, u32); 4] = [
-    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+/// How long closing the app waits for the vaults to save and close.
+const CLOSE_TIME: Duration = Duration::from_secs(5);
+
+/// The events that can change the list of vault windows, as (first, last) ranges.
+const WATCHED_EVENTS: [(u32, u32); 2] = [
     (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), // create, destroy, show, hide
     (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
 ];
 
-/// What Windows sends to the rail when something about the reserved strip changes.
-const WM_STRIP_EVENT: u32 = WM_APP + 0x51;
-/// What the rail sends itself to take its place in the strip again.
-const WM_DOCK: u32 = WM_APP + 0x52;
+/// The parts of a window's style that draw its title bar and borders, and `WS_MAXIMIZE`, because a
+/// maximised window would refuse the place we give it.
+///
+/// The minimise and maximise boxes stay. Nothing shows them without a title bar, but Obsidian's
+/// own buttons only work with them.
+const FRAME: u32 = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MAXIMIZE.0;
+
+/// What our window sends itself to put the typing focus in the vault.
+const WM_FOCUS_VAULT: u32 = WM_APP + 0x61;
+
+/// What is on show. Null handles mean "nothing yet".
+#[derive(Clone, Copy, Default)]
+struct Shown {
+    host: HWND,
+    vault: HWND,
+    rail_width: f32,
+    /// Reports when a window of this process (the vault's) moves.
+    hooks: Option<(u32, [HWINEVENTHOOK; 2])>,
+    /// The user is dragging the vault or one of its edges.
+    dragged: bool,
+}
+
+thread_local! {
+    /// Windows passes its callbacks no data of ours, so what they need is kept here. All of them
+    /// run on the thread that made our window, and every thread has its own copy of this, so no
+    /// lock is needed.
+    static SHOWN: Cell<Shown> = Cell::default();
+}
 
 #[derive(Clone, Copy)]
 pub struct WindowsBackend;
@@ -71,22 +100,22 @@ impl WindowBackend for WindowsBackend {
 
         let mut vault_windows = Vec::new();
         for hwnd in windows {
-            if !is_visible(hwnd) || !is_obsidian(hwnd) {
+            let attached = is_attached(hwnd);
+            if !(attached || is_visible(hwnd)) || !is_obsidian(hwnd) {
                 continue;
             }
             let title = window_title(hwnd);
-            match title_without_app(&title) {
-                Some(title) => vault_windows.push(VaultWindow {
-                    id: WindowId(hwnd.0 as isize),
-                    title: title.to_owned(),
-                    minimised: is_minimised(hwnd),
-                }),
-                None => {
-                    tracing::warn!("an Obsidian window has a title without a vault name");
-                    // The title can name a note in an unlisted vault: debug builds only.
-                    tracing::debug!(title);
-                }
+            let without_app = title_without_app(&title);
+            if without_app.is_none() && !attached {
+                tracing::debug!("an Obsidian window has a title without a vault name");
+                continue;
             }
+            vault_windows.push(VaultWindow {
+                id: WindowId(hwnd.0 as isize),
+                title: without_app.unwrap_or_default().to_owned(),
+                pop_out: !attached && is_pop_out(hwnd),
+                visible: is_visible(hwnd),
+            });
         }
         vault_windows
     }
@@ -104,211 +133,545 @@ impl WindowBackend for WindowsBackend {
         }
     }
 
-    fn reserve_rail_strip(&self, rail: WindowId, width: f32) -> anyhow::Result<()> {
-        let hwnd = hwnd_of(rail);
-        if app_bar_message(ABM_NEW, &mut app_bar_data(hwnd)) == 0 {
-            bail!("Windows refused to reserve the strip");
-        }
-        // The callback gets the width as a plain number, so pass the bits of the f32.
-        // SAFETY: `rail_proc` has the signature Windows expects, and `hwnd` is our own window on
+    fn prepare_host(&self, host: WindowId, rail_width: f32) -> anyhow::Result<()> {
+        let host = hwnd_of(host);
+        // SAFETY: `host_proc` has the signature Windows expects, and `host` is our own window on
         // this thread.
-        let watching =
-            unsafe { SetWindowSubclass(hwnd, Some(rail_proc), 1, width.to_bits() as usize) };
-        if !watching.as_bool() {
-            tracing::warn!("the rail won't follow screen changes");
+        if !unsafe { SetWindowSubclass(host, Some(host_proc), 1, 0) }.as_bool() {
+            bail!("Windows won't report when our window moves");
         }
-        dock(hwnd, width)
+        SHOWN.set(Shown {
+            host,
+            rail_width,
+            ..Shown::default()
+        });
+        // Our title bar must fade when the user goes from the vault to another program. Windows
+        // tells the vault about that, not us.
+        let event = (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+        hook_events(event, 0, on_foreground_change);
+        Ok(())
     }
 
-    fn release_rail_strip(&self, rail: WindowId) {
-        app_bar_message(ABM_REMOVE, &mut app_bar_data(hwnd_of(rail)));
+    fn original(&self, vault: WindowId) -> anyhow::Result<Original> {
+        let hwnd = hwnd_of(vault);
+        let (place, maximised) = normal_place(hwnd).context("cannot read the window's place")?;
+        Ok(Original {
+            style: style(hwnd),
+            maximised,
+            place: [place.left, place.top, place.right, place.bottom],
+        })
     }
 
-    fn snap(&self, window: WindowId) -> anyhow::Result<()> {
-        let hwnd = hwnd_of(window);
-        // Moving a window waits for its program, so a frozen one would freeze the rail too.
-        if is_hung(hwnd) {
+    fn attach(&self, host: WindowId, vault: WindowId) -> anyhow::Result<()> {
+        let (host, vault) = (hwnd_of(host), hwnd_of(vault));
+        // The calls below wait for Obsidian, so a frozen one would freeze us too.
+        if is_hung(vault) {
             bail!("the window is not responding");
         }
-        // A maximised window ignores a new position. One that was minimised while maximised comes
-        // back maximised, and then needs a second restore.
-        if is_minimised(hwnd) {
-            show(hwnd, SW_RESTORE);
+        // First the owner: when a window with an owner is hidden, the owner gets the focus, and
+        // with it the right to pass the focus on. Without one, some other program gets it.
+        set_owner(vault, host);
+        if owner(vault) != host {
+            bail!("Windows refused to attach the window");
         }
-        if is_maximised(hwnd) {
-            show(hwnd, SW_RESTORE);
+        if is_minimised(vault) {
+            show(vault, SW_SHOWNOACTIVATE);
         }
-
-        let target = primary_monitor()?.work;
-        place(hwnd, target, SWP_NOACTIVATE)?;
-        let with_border = add_invisible_border(hwnd, target)?;
-        if with_border != target {
-            place(hwnd, with_border, SWP_NOACTIVATE)?;
+        // The taskbar button goes when a window that has an owner is hidden and shown again.
+        show(vault, SW_HIDE);
+        strip_frame(vault);
+        if has_frame(vault) {
+            bail!("Windows refused to remove the window's frame");
         }
         Ok(())
     }
 
-    fn focus(&self, window: WindowId) {
-        let hwnd = hwnd_of(window);
-        // SAFETY: takes any handle; a closed window gives false.
-        if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+    fn detach(&self, vault: WindowId, original: &Original) {
+        let vault = hwnd_of(vault);
+        if is_hung(vault) {
+            tracing::warn!("a window that is not responding keeps its place in the app");
             return;
         }
-        tracing::info!("Windows kept the focus where it was; flashing the taskbar button");
-        let flash = FLASHWINFO {
-            cbSize: size_of::<FLASHWINFO>() as u32,
-            hwnd,
-            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
-            uCount: 3,
-            dwTimeout: 0,
+        give_back(vault, original);
+        let command = if original.maximised {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNOACTIVATE
         };
-        // SAFETY: `flash` is complete and only read during the call.
-        let _ = unsafe { FlashWindowEx(&raw const flash) };
+        show(vault, command);
     }
 
-    fn set_minimised(&self, window: WindowId, minimised: bool) {
-        let hwnd = hwnd_of(window);
-        if is_hung(hwnd) {
-            tracing::warn!("skipped a window that is not responding");
-            return;
+    fn rescue(&self, vault: WindowId, original: &Original) {
+        let hwnd = hwnd_of(vault);
+        // Windows reuses the numbers of closed windows, so check that this is still a vault.
+        let is_vault = is_obsidian(hwnd) && title_without_app(&window_title(hwnd)).is_some();
+        if is_vault && (!is_visible(hwnd) || !has_frame(hwnd)) {
+            self.detach(vault, original);
         }
-        // Minimising "without activating" leaves the focus on the vault just chosen.
-        show(
-            hwnd,
-            if minimised {
-                SW_SHOWMINNOACTIVE
-            } else {
-                SW_RESTORE
-            },
-        );
+    }
+
+    fn show_only(&self, host: WindowId, vault: Option<WindowId>) -> anyhow::Result<()> {
+        let host = hwnd_of(host);
+        let vault = vault.map(hwnd_of).unwrap_or_default();
+        let mut shown = SHOWN.get();
+
+        if !vault.is_invalid() {
+            if is_hung(vault) {
+                bail!("the window is not responding");
+            }
+            if has_frame(vault) {
+                strip_frame(vault);
+            }
+            // No space means our window is minimised. `follow` shows the vault when it comes back.
+            if let Some(space) = vault_space(host, shown.rail_width) {
+                place(vault, space, false)?;
+                show(vault, SW_SHOWNA);
+            }
+            shown.hooks = watch_moves(vault, shown.hooks);
+        }
+        shown.vault = vault;
+        shown.dragged = false;
+        SHOWN.set(shown);
+
+        for other in top_level_windows()? {
+            let hide = other != vault && owner(other) == host && is_visible(other);
+            if hide && is_obsidian(other) && !is_hung(other) {
+                show(other, SW_HIDE);
+            }
+        }
+        Ok(())
+    }
+
+    fn focus_vault(&self, host: WindowId) {
+        // Done directly, egui would take the focus back while it finishes with the click.
+        post(hwnd_of(host), WM_FOCUS_VAULT);
+    }
+
+    fn is_visible(&self, window: WindowId) -> bool {
+        is_visible(hwnd_of(window))
+    }
+
+    fn is_foreground(&self, window: WindowId) -> bool {
+        foreground() == hwnd_of(window)
+    }
+
+    fn close_all(&self, host: WindowId, vaults: &[(WindowId, Original)]) {
+        SHOWN.set(Shown::default()); // nothing follows our window any more
+        show(hwnd_of(host), SW_HIDE);
+
+        for (vault, original) in vaults {
+            let vault = hwnd_of(*vault);
+            if !is_hung(vault) {
+                show(vault, SW_HIDE);
+                // Obsidian remembers its window's place as it closes, so give that back first.
+                give_back(vault, original);
+            }
+            post(vault, WM_CLOSE);
+        }
+
+        let start = Instant::now();
+        while start.elapsed() < CLOSE_TIME && vaults.iter().any(|(id, _)| exists(hwnd_of(*id))) {
+            let mut message = MSG::default();
+            // Closing windows can send us messages and wait for the answer. Looking in the queue
+            // lets Windows deliver them.
+            // SAFETY: `message` is valid to write to for the length of the call.
+            let _ = unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_NOREMOVE) };
+            thread::sleep(Duration::from_millis(10));
+        }
+        for (vault, original) in vaults {
+            if exists(hwnd_of(*vault)) {
+                tracing::warn!("a vault did not close; showing it as a window of its own");
+                self.detach(*vault, original);
+            }
+        }
     }
 }
 
-/// Windows calls this for every message to the rail's window, before eframe sees it.
-extern "system" fn rail_proc(
-    hwnd: HWND,
+/// Windows calls this for every message to our window, before eframe sees it.
+extern "system" fn host_proc(
+    host: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _id: usize,
-    width_bits: usize,
+    _data: usize,
 ) -> LRESULT {
-    let strip_moved = message == WM_STRIP_EVENT && wparam.0 == ABN_POSCHANGED as usize;
-    if strip_moved || message == WM_DISPLAYCHANGE || message == WM_DPICHANGED {
-        // Dock after Windows has finished this change, not in the middle of it.
-        // SAFETY: posts a plain message without pointers to our own window.
-        if let Err(error) = unsafe { PostMessageW(Some(hwnd), WM_DOCK, WPARAM(0), LPARAM(0)) } {
-            tracing::warn!("cannot ask the rail to dock again: {error}");
+    // SAFETY: passes the message on, as every subclass callback must.
+    let pass_on = |wparam| unsafe { DefSubclassProc(host, message, wparam, lparam) };
+    match message {
+        // "Draw the title bar as inactive." Not while the focus is in a vault that is part of us.
+        WM_NCACTIVATE if is_part_of(foreground(), host) => pass_on(WPARAM(1)),
+        // The user came back with Alt-Tab or the taskbar, not with a click on something here.
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_ACTIVE => {
+            post(host, WM_FOCUS_VAULT);
+            pass_on(wparam)
         }
-    }
-    if message == WM_DOCK {
-        if let Err(error) = dock(hwnd, f32::from_bits(width_bits as u32)) {
-            tracing::warn!("cannot dock the rail again: {error:#}");
+        WM_SYSCOMMAND => {
+            let result = pass_on(wparam);
+            // The user has finished with the title bar or a window edge. The low four bits are
+            // for Windows itself.
+            if [SC_MOVE, SC_SIZE, SC_MAXIMIZE, SC_RESTORE].contains(&(wparam.0 as u32 & 0xFFF0)) {
+                post(host, WM_FOCUS_VAULT);
+            }
+            result
         }
-        return LRESULT(0);
-    }
-    // SAFETY: passes the message on unchanged, as every subclass callback must.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-}
-
-/// Claims the strip at the left edge of the primary monitor and moves the rail into it.
-fn dock(hwnd: HWND, width: f32) -> anyhow::Result<()> {
-    let monitor = primary_monitor()?;
-    let width = (width * monitor.scale).round() as i32;
-
-    let mut data = app_bar_data(hwnd);
-    data.rc = monitor.full;
-    data.rc.right = data.rc.left + width;
-    // Windows moves the rectangle clear of the taskbar and other bars, so set the width again.
-    app_bar_message(ABM_QUERYPOS, &mut data);
-    data.rc.right = data.rc.left + width;
-    app_bar_message(ABM_SETPOS, &mut data);
-    place(hwnd, data.rc, SWP_NOZORDER | SWP_NOACTIVATE)
-}
-
-fn app_bar_data(hwnd: HWND) -> APPBARDATA {
-    APPBARDATA {
-        cbSize: size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
-        uCallbackMessage: WM_STRIP_EVENT,
-        uEdge: ABE_LEFT,
-        ..Default::default()
+        WM_WINDOWPOSCHANGED => {
+            let result = pass_on(wparam);
+            follow();
+            result
+        }
+        WM_FOCUS_VAULT => {
+            let vault = SHOWN.get().vault;
+            // Never take the focus from another program.
+            if foreground() == host && is_visible(vault) {
+                // SAFETY: takes any handle; a closed window gives false.
+                let focused = unsafe { SetForegroundWindow(vault) };
+                if !focused.as_bool() {
+                    tracing::info!("Windows refused to put the focus in the vault");
+                }
+            }
+            LRESULT(0)
+        }
+        _ => pass_on(wparam),
     }
 }
 
-fn app_bar_message(message: u32, data: &mut APPBARDATA) -> usize {
-    // SAFETY: `data` is complete, and Windows only changes its rectangle during the call.
-    unsafe { SHAppBarMessage(message, data) }
-}
-
-struct Monitor {
-    full: RECT,
-    /// Without the taskbar and the rail's strip.
-    work: RECT,
-    /// 1.0 at 100%, 1.5 at 150%.
-    scale: f32,
-}
-
-fn primary_monitor() -> anyhow::Result<Monitor> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
+/// Puts the vault on show back in its space, without waiting for Obsidian.
+///
+/// Runs after every move of our window, and when the vault itself moved or got its frame back.
+fn follow() {
+    let shown = SHOWN.get();
+    let vault = shown.vault;
+    // While the user drags the vault, our window follows it, and not the other way round.
+    if vault.is_invalid() || shown.dragged || is_hung(vault) {
+        return;
+    }
+    let Some(space) = vault_space(shown.host, shown.rail_width) else {
+        return; // minimised: Windows hides the vault, and shows it again later
     };
-    let (mut dpi, mut dpi_y) = (0, 0);
-    // SAFETY: the primary monitor always contains the point 0,0, and the three variables are valid
-    // to write to for the length of the calls.
-    unsafe {
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(monitor, &raw mut info)
-            .ok()
-            .context("cannot read the primary monitor's size")?;
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut dpi_y)
-            .context("cannot read the primary monitor's scaling")?;
+    if has_frame(vault) {
+        strip_frame(vault);
     }
-    Ok(Monitor {
-        full: info.rcMonitor,
-        work: info.rcWork,
-        scale: dpi as f32 / 96.0,
+    if !is_visible(vault) {
+        show_later(vault, SW_SHOWNA);
+    }
+    if window_rect(vault) != space
+        && let Err(error) = place(vault, space, true)
+        && exists(vault)
+    {
+        tracing::warn!("the vault didn't follow the window: {error:#}");
+    }
+}
+
+/// The part of our window beside the rail, in real screen pixels. `None` while minimised.
+fn vault_space(host: HWND, rail_width: f32) -> Option<RECT> {
+    if is_minimised(host) {
+        return None;
+    }
+    let mut client = RECT::default();
+    // SAFETY: `client` is valid to write to; a bad handle gives an error.
+    unsafe { GetClientRect(host, &raw mut client) }.ok()?;
+    // SAFETY: takes any handle; a closed window gives 0.
+    let scale = unsafe { GetDpiForWindow(host) } as f32 / 96.0;
+    let rail = (rail_width * scale).round() as i32;
+
+    let mut corner = POINT { x: rail, y: 0 };
+    // SAFETY: `corner` is valid to write to for the length of the call.
+    if !unsafe { ClientToScreen(host, &raw mut corner) }.as_bool() {
+        return None;
+    }
+    Some(RECT {
+        left: corner.x,
+        top: corner.y,
+        right: corner.x + (client.right - rail).max(1),
+        bottom: corner.y + client.bottom.max(1),
     })
 }
 
-/// Windows 10 and 11 count a few invisible pixels around a window as part of it. This grows
-/// `target` by that border, so the part the user sees fills it exactly.
-fn add_invisible_border(hwnd: HWND, target: RECT) -> anyhow::Result<RECT> {
-    let (mut whole, mut visible) = (RECT::default(), RECT::default());
-    // SAFETY: both rectangles are valid to write to, and the size passed is the size of a `RECT`.
-    unsafe {
-        GetWindowRect(hwnd, &raw mut whole)?;
-        DwmGetWindowAttribute(
+/// Reports moves of the vault's process to `on_vault_move`. Vaults normally share one process, so
+/// the hooks stay as they are most of the time.
+fn watch_moves(
+    vault: HWND,
+    old: Option<(u32, [HWINEVENTHOOK; 2])>,
+) -> Option<(u32, [HWINEVENTHOOK; 2])> {
+    let process = process_id(vault);
+    if let Some((watched, hooks)) = old {
+        if watched == process {
+            return old;
+        }
+        for hook in hooks {
+            // SAFETY: the hook was set on this thread and is not used after this.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+    }
+    let events = [
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ];
+    let hooks = events.map(|events| hook_events(events, process, on_vault_move));
+    Some((process, hooks))
+}
+
+/// The vault moved, or the user starts or stops dragging it.
+///
+/// With Obsidian's own frame style, its outer pixels still act as window edges, and it has its own
+/// minimise and maximise buttons. The user means the whole app with those, so pass them on.
+extern "system" fn on_vault_move(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let mut shown = SHOWN.get();
+    let (host, vault) = (shown.host, shown.vault);
+    if object != OBJID_WINDOW.0 || hwnd != vault || is_hung(vault) {
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        shown.dragged = true;
+        SHOWN.set(shown);
+        return;
+    }
+    if shown.dragged {
+        follow_vault();
+        if event == EVENT_SYSTEM_MOVESIZEEND {
+            shown.dragged = false;
+            SHOWN.set(shown);
+            follow(); // for what our window could not do, such as getting smaller than its minimum
+        }
+        return;
+    }
+    if is_minimised(vault) && !is_minimised(host) {
+        // Windows hides the vault with our window, but only if it is not minimised itself.
+        show(vault, SW_SHOWNOACTIVATE);
+        command(host, SC_MINIMIZE);
+    } else if style(vault) & WS_MAXIMIZE.0 != 0 {
+        strip_frame(vault);
+        command(
+            host,
+            if is_maximised(host) {
+                SC_RESTORE
+            } else {
+                SC_MAXIMIZE
+            },
+        );
+    }
+    follow();
+}
+
+/// The opposite of `follow`: moves our window so that its vault space is where the vault is now.
+fn follow_vault() {
+    let shown = SHOWN.get();
+    let host = shown.host;
+    if is_maximised(host) {
+        return; // it fills the screen, so the vault goes back when the user lets go
+    }
+    let Some(space) = vault_space(host, shown.rail_width) else {
+        return;
+    };
+    let (vault, mut rect) = (window_rect(shown.vault), window_rect(host));
+    if vault == space {
+        return;
+    }
+    rect.left += vault.left - space.left;
+    rect.top += vault.top - space.top;
+    rect.right += vault.right - space.right;
+    rect.bottom += vault.bottom - space.bottom;
+    if let Err(error) = place(host, rect, false) {
+        tracing::warn!("the window didn't follow the vault: {error:#}");
+    }
+}
+
+extern "system" fn on_foreground_change(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let host = SHOWN.get().host;
+    if host.is_invalid() {
+        return;
+    }
+    let active = WPARAM(is_part_of(foreground(), host).into());
+    // SAFETY: a plain message without pointers, to our own window on this thread.
+    unsafe { SendMessageW(host, WM_NCACTIVATE, Some(active), None) };
+}
+
+type EventCallback = extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32);
+
+/// Asks Windows to call `callback` on this thread for a (first, last) range of events. Process 0
+/// means all of them: Obsidian can start later.
+fn hook_events((first, last): (u32, u32), process: u32, callback: EventCallback) -> HWINEVENTHOOK {
+    // SAFETY: the callback has the signature Windows expects. Hooks end with their thread.
+    let hook = unsafe {
+        SetWinEventHook(
+            first,
+            last,
+            None,
+            Some(callback),
+            process,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        tracing::error!("Windows refused the event hook for {first:#x}; the rail may lag");
+    }
+    hook
+}
+
+/// Takes the title bar and borders off. `WS_POPUP` is the style for a window without them.
+fn strip_frame(hwnd: HWND) {
+    set_style(hwnd, style(hwnd) & !FRAME | WS_POPUP.0);
+}
+
+fn has_frame(hwnd: HWND) -> bool {
+    style(hwnd) & (WS_THICKFRAME.0 | WS_CAPTION.0 | WS_MAXIMIZE.0) != 0
+}
+
+/// Undoes `attach`, but leaves the window hidden.
+fn give_back(hwnd: HWND, original: &Original) {
+    show(hwnd, SW_HIDE);
+    set_owner(hwnd, HWND::default());
+    let state = WS_VISIBLE.0 | WS_MAXIMIZE.0 | WS_MINIMIZE.0;
+    set_style(hwnd, original.style & !state);
+
+    let [left, top, right, bottom] = original.place;
+    let placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: SW_HIDE.0 as u32,
+        rcNormalPosition: RECT {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        ..Default::default()
+    };
+    // SAFETY: `placement` is complete and only read during the call.
+    if let Err(error) = unsafe { SetWindowPlacement(hwnd, &raw const placement) } {
+        tracing::warn!("cannot put a window back in its place: {error}");
+    }
+}
+
+fn style(hwnd: HWND) -> u32 {
+    // SAFETY: takes any handle; a closed window gives 0. A style has 32 bits.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+}
+
+fn set_style(hwnd: HWND, style: u32) {
+    // SAFETY: only changes a number of the window; a window we may not change stays as it is. The
+    // second call makes Windows draw the new frame, and moves nothing.
+    let result = unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        SetWindowPos(
             hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut visible).cast(),
-            size_of::<RECT>() as u32,
-        )?;
-    }
-    // Anything bigger is not a border but a window caught in the middle of an animation.
-    let border = |pixels: i32| {
-        if (0..=40).contains(&pixels) {
-            pixels
-        } else {
-            0
-        }
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
     };
-    Ok(RECT {
-        left: target.left - border(visible.left - whole.left),
-        top: target.top - border(visible.top - whole.top),
-        right: target.right + border(whole.right - visible.right),
-        bottom: target.bottom + border(whole.bottom - visible.bottom),
-    })
+    if let Err(error) = result {
+        tracing::warn!("cannot change a window's frame: {error}");
+    }
 }
 
-/// Moves a window to the top of the stack and to `rect`, in real screen pixels.
-fn place(hwnd: HWND, rect: RECT, flags: SET_WINDOW_POS_FLAGS) -> anyhow::Result<()> {
+fn owner(hwnd: HWND) -> HWND {
+    // SAFETY: takes any handle. No owner and a closed window both give an error, here a null one.
+    unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default()
+}
+
+/// Despite its name, `GWLP_HWNDPARENT` sets the owner of a top-level window, not its parent.
+fn set_owner(hwnd: HWND, owner: HWND) {
+    // SAFETY: only changes the owner; a window we may not change stays as it is.
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize) };
+}
+
+/// True if the window's owner is one of our own windows.
+fn is_attached(hwnd: HWND) -> bool {
+    let owner = owner(hwnd);
+    !owner.is_invalid() && process_id(owner) == std::process::id()
+}
+
+/// True for our window, the vaults attached to it, and their dialogs.
+fn is_part_of(hwnd: HWND, host: HWND) -> bool {
+    // SAFETY: takes any handle; a closed window gives a null one, which is never the host.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    root == host
+}
+
+fn foreground() -> HWND {
+    // SAFETY: no conditions. Null while the focus is changing hands.
+    unsafe { GetForegroundWindow() }
+}
+
+fn exists(hwnd: HWND) -> bool {
+    // SAFETY: takes any handle.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Where a window is when it is not maximised or minimised, and whether it is maximised now, or
+/// would be after restoring it.
+fn normal_place(hwnd: HWND) -> windows::core::Result<(RECT, bool)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement` is valid to write to and carries its own size, as Windows asks.
+    unsafe { GetWindowPlacement(hwnd, &raw mut placement)? };
+    let minimised = is_minimised(hwnd);
+    let maximised = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || minimised && placement.flags.contains(WPF_RESTORETOMAXIMIZED);
+    Ok((placement.rcNormalPosition, maximised))
+}
+
+/// Tells a note popped out of Obsidian from a vault's main window. They look the same, but Obsidian
+/// gives only the main window a minimum size (about 230 pixels; a pop-out answers 16).
+fn is_pop_out(hwnd: HWND) -> bool {
+    let mut sizes = MINMAXINFO::default();
+    // SAFETY: Windows copies `sizes` to the other program and back, and the call returns before
+    // `sizes` goes out of scope, at the latest after 200 ms.
+    let answer = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM(&raw mut sizes as isize),
+            SMTO_ABORTIFHUNG,
+            200,
+            None,
+        )
+    };
+    answer.0 != 0 && sizes.ptMinTrackSize.x < 100
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is valid to write to; a closed window leaves it empty.
+    let _ = unsafe { GetWindowRect(hwnd, &raw mut rect) };
+    rect
+}
+
+/// Moves a window to `rect`, in real screen pixels. `later` doesn't wait for its program.
+fn place(hwnd: HWND, rect: RECT, later: bool) -> anyhow::Result<()> {
+    let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    if later {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
     // SAFETY: takes any handle; a closed window gives an error.
     unsafe {
         SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            None,
             rect.left,
             rect.top,
             rect.right - rect.left,
@@ -319,9 +682,32 @@ fn place(hwnd: HWND, rect: RECT, flags: SET_WINDOW_POS_FLAGS) -> anyhow::Result<
     .context("Windows refused to move the window")
 }
 
+/// Shows, hides or restores a window, and waits until its program has done it.
 fn show(hwnd: HWND, command: SHOW_WINDOW_CMD) {
     // SAFETY: takes any handle. The result only says whether the window was visible before.
     let _ = unsafe { ShowWindow(hwnd, command) };
+}
+
+fn show_later(hwnd: HWND, command: SHOW_WINDOW_CMD) {
+    // SAFETY: takes any handle. The result only says whether the request was sent.
+    let _ = unsafe { ShowWindowAsync(hwnd, command) };
+}
+
+/// Puts a message without data in a window's queue, without waiting for an answer.
+fn post(hwnd: HWND, message: u32) {
+    post_with(hwnd, message, WPARAM(0));
+}
+
+/// Does what the window's own minimise, maximise or restore button does.
+fn command(hwnd: HWND, command: u32) {
+    post_with(hwnd, WM_SYSCOMMAND, WPARAM(command as usize));
+}
+
+fn post_with(hwnd: HWND, message: u32, wparam: WPARAM) {
+    // SAFETY: the messages we send carry no pointers; a closed window gives an error.
+    if let Err(error) = unsafe { PostMessageW(Some(hwnd), message, wparam, LPARAM(0)) } {
+        tracing::debug!("cannot post message {message:#x}: {error}");
+    }
 }
 
 fn hwnd_of(id: WindowId) -> HWND {
@@ -338,23 +724,8 @@ thread_local! {
 fn forward_window_events(events: Sender<WindowId>) {
     EVENTS.with(|cell| cell.set(events).expect("a new thread has no sender yet"));
 
-    for (first, last) in WATCHED_EVENTS {
-        // SAFETY: `on_window_event` has the signature Windows expects. The hooks end with this
-        // thread, which lives until the app exits.
-        let hook = unsafe {
-            SetWinEventHook(
-                first,
-                last,
-                None,
-                Some(on_window_event),
-                0, // every process: Obsidian can start later
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
-        if hook.is_invalid() {
-            tracing::error!("Windows refused the event hook for {first:#x}; the rail may lag");
-        }
+    for events in WATCHED_EVENTS {
+        hook_events(events, 0, on_window_event);
     }
 
     // Windows delivers the events while this thread waits for messages. None are ever sent to it,
@@ -469,16 +840,12 @@ fn is_obsidian(hwnd: HWND) -> bool {
 
 /// Full path of the program that owns the window.
 fn process_path(hwnd: HWND) -> windows::core::Result<String> {
-    let mut process_id = 0u32;
-    // SAFETY: `process_id` is valid to write to for the length of the call.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
-
     // SAFETY: asks for a new handle that only we own; `Owned` closes it when it goes out of scope.
     let process: Owned<HANDLE> = unsafe {
         Owned::new(OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION,
             false,
-            process_id,
+            process_id(hwnd),
         )?)
     };
 
@@ -494,4 +861,12 @@ fn process_path(hwnd: HWND) -> windows::core::Result<String> {
         )?;
     }
     Ok(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+/// The number of the process that owns the window, or 0 if the window is gone.
+fn process_id(hwnd: HWND) -> u32 {
+    let mut id = 0u32;
+    // SAFETY: `id` is valid to write to for the length of the call.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut id)) };
+    id
 }
