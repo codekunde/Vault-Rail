@@ -1,0 +1,5 @@
+/target/
+/reference/
+*.log
+CLAUDE.md
+.claude/
