@@ -43,6 +43,12 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        // Don't wait for the screen refresh after drawing. eframe draws inside every resize step, so
+        // with the wait a dragged edge, and the vault with it, runs 2 to 3 frames behind the mouse.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         // eframe saves the window's size and place here, and puts them back at the next start.
         persistence_path: Some(folder.join("window.ron")),
         ..Default::default()
