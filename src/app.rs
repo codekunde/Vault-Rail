@@ -127,6 +127,8 @@ pub struct VaultRailApp {
     /// Where the menu of the rail itself opened, from top.
     rail_menu_at: f32,
     changes: Receiver<Vec<VaultWindow>>,
+    /// egui's scale (screen pixels per logical pixel) in the last frame, to log its changes.
+    scale: f32,
 }
 
 impl VaultRailApp {
@@ -178,6 +180,7 @@ impl VaultRailApp {
             renaming: None,
             rail_menu_at: 0.0,
             changes,
+            scale: 0.0,
         })
     }
 
@@ -593,6 +596,12 @@ impl eframe::App for VaultRailApp {
             self.take_in(&windows);
         }
         self.check_opening(ctx);
+        // Display scaling: egui should follow Windows' scale; the log shows whether it did.
+        let scale = ctx.pixels_per_point();
+        if scale != self.scale {
+            tracing::info!("scale {scale:.2}");
+            self.scale = scale;
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1140,6 +1149,7 @@ mod tests {
                 renaming: None,
                 rail_menu_at: 0.0,
                 changes: channel().1,
+                scale: 0.0,
             };
             let mut screen = Self { ctx, app, folder };
             screen.frame(vec![]);
