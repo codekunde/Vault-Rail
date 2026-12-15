@@ -39,7 +39,10 @@ fn main() -> anyhow::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Vault Rail")
         .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([config.rail.width + 480.0, 400.0]);
+        .with_min_inner_size([config.rail.width + 480.0, 400.0])
+        // An empty icon tells eframe to set none (it would use egui's logo). The window gets the
+        // exe's own icon instead, with its hand-drawn small sizes (`platform::windows`).
+        .with_icon(egui::IconData::default());
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,

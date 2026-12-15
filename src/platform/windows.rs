@@ -17,16 +17,20 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRectRgn, DeleteObject, GDI_REGION_TYPE, GetWindowRgnBox, RGN_ERROR,
+    SetWindowRgn,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
     IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SetWindowSubclass,
@@ -37,19 +41,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
     GA_ROOTOWNER, GW_OWNER, GWL_STYLE, GWLP_HWNDPARENT, GetAncestor, GetClientRect,
     GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
-    SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LR_DEFAULTCOLOR, LoadImageW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SHOW_WINDOW_CMD,
+    SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
     ShowWindowAsync, WA_ACTIVE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SYSCOMMAND,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SETICON, WM_SYSCOMMAND,
     WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, Owned, PWSTR, w};
+use windows::core::{BOOL, HRESULT, HSTRING, Owned, PCWSTR, PWSTR, w};
 
 use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app, vault_link};
 
@@ -205,6 +210,7 @@ impl WindowBackend for WindowsBackend {
             rail_width,
             ..Shown::default()
         });
+        set_window_icons(host);
         // Our title bar must fade when the user goes from the vault to another program. Windows
         // tells the vault about that, not us.
         let event = (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
@@ -284,7 +290,10 @@ impl WindowBackend for WindowsBackend {
             }
             // No space means our window is minimised. `follow` shows the vault when it comes back.
             if let Some(space) = vault_space(host, shown.rail_width) {
-                place(vault, space, false)?;
+                let insets = border_insets(vault);
+                let rect = grow(space, insets);
+                place(vault, rect, false)?;
+                clip_border(vault, rect, insets);
                 show(vault, SW_SHOWNA);
             }
             shown.hooks = watch_moves(vault, shown.hooks);
@@ -454,12 +463,112 @@ fn follow() {
     if !is_visible(vault) {
         show_later(vault, SW_SHOWNA);
     }
-    if window_rect(vault) != space
-        && let Err(error) = place(vault, space, true)
+    let insets = border_insets(vault);
+    let rect = grow(space, insets);
+    if window_rect(vault) != rect
+        && let Err(error) = place(vault, rect, true)
         && exists(vault)
     {
         tracing::warn!("the vault didn't follow the window: {error:#}");
     }
+    clip_border(vault, rect, insets);
+}
+
+/// How far the vault's content sits inside its window on each side, as a `RECT` of four widths.
+///
+/// With Obsidian's own frame style (its default), its window keeps a 7 px border on the left, right
+/// and bottom at 100 % (Electron keeps it for resizing), and that stays after `strip_frame`. Windows
+/// draws it black. With the native frame style there is none. Read anew each time, as it changes
+/// with the screen's scale.
+fn border_insets(vault: HWND) -> RECT {
+    let window = window_rect(vault);
+    let mut client = RECT::default();
+    // SAFETY: `client` is valid to write to; a bad handle gives an error.
+    if unsafe { GetClientRect(vault, &raw mut client) }.is_err() || client.right <= 0 {
+        return RECT::default(); // minimised or gone
+    }
+    let mut corner = POINT::default();
+    // SAFETY: `corner` is valid to write to for the length of the call.
+    if !unsafe { ClientToScreen(vault, &raw mut corner) }.as_bool() {
+        return RECT::default();
+    }
+    let insets = RECT {
+        left: corner.x - window.left,
+        top: corner.y - window.top,
+        right: window.right - (corner.x + client.right),
+        bottom: window.bottom - (corner.y + client.bottom),
+    };
+    // Anything else is a window caught halfway through a change: no border then.
+    let sane = |width: i32| (0..=64).contains(&width);
+    if [insets.left, insets.top, insets.right, insets.bottom]
+        .into_iter()
+        .all(sane)
+    {
+        insets
+    } else {
+        RECT::default()
+    }
+}
+
+/// `space` made larger by `insets` on each side: where the vault's window goes so that its content
+/// fills the space.
+fn grow(space: RECT, insets: RECT) -> RECT {
+    RECT {
+        left: space.left - insets.left,
+        top: space.top - insets.top,
+        right: space.right + insets.right,
+        bottom: space.bottom + insets.bottom,
+    }
+}
+
+/// The opposite of `grow`.
+fn shrink(rect: RECT, insets: RECT) -> RECT {
+    RECT {
+        left: rect.left + insets.left,
+        top: rect.top + insets.top,
+        right: rect.right - insets.right,
+        bottom: rect.bottom - insets.bottom,
+    }
+}
+
+/// Cuts the vault's border off with a window region, so that only its content shows and takes the
+/// mouse: the border would lie over the rail and past our window's edges. `rect` is the window's
+/// place (it may not be there yet, `follow` moves it later). Changed only when the size changed,
+/// because the call waits for Obsidian.
+fn clip_border(vault: HWND, rect: RECT, insets: RECT) {
+    let none = insets == RECT::default();
+    let wanted = RECT {
+        left: insets.left,
+        top: insets.top,
+        right: rect.right - rect.left - insets.right,
+        bottom: rect.bottom - rect.top - insets.bottom,
+    };
+    let mut current = RECT::default();
+    // SAFETY: `current` is valid to write to. Reads Windows' copy of the region; nothing is sent.
+    let kind = unsafe { GetWindowRgnBox(vault, &raw mut current) };
+    let has_region = kind != RGN_ERROR && kind != GDI_REGION_TYPE(0);
+    if none && !has_region || !none && has_region && current == wanted {
+        return;
+    }
+    if none {
+        unclip(vault);
+        return;
+    }
+    // SAFETY: a new region in window coordinates. On success Windows owns it; on failure it is ours
+    // to delete.
+    unsafe {
+        let region = CreateRectRgn(wanted.left, wanted.top, wanted.right, wanted.bottom);
+        if SetWindowRgn(vault, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+            tracing::warn!("cannot hide the vault's border");
+        }
+    }
+}
+
+/// Takes `clip_border`'s region away again.
+fn unclip(vault: HWND) {
+    // SAFETY: no region means the whole window; Windows deletes the old one.
+    unsafe { SetWindowRgn(vault, None, true) };
 }
 
 /// The part of our window beside the rail, in real screen pixels. `None` while minimised.
@@ -571,7 +680,9 @@ fn follow_vault() {
     let Some(space) = vault_space(host, shown.rail_width) else {
         return;
     };
-    let (vault, mut rect) = (window_rect(shown.vault), window_rect(host));
+    // Where the vault's content is, without the border `clip_border` cuts off.
+    let vault = shrink(window_rect(shown.vault), border_insets(shown.vault));
+    let mut rect = window_rect(host);
     if vault == space {
         return;
     }
@@ -637,6 +748,7 @@ fn has_frame(hwnd: HWND) -> bool {
 /// Undoes `attach`, but leaves the window hidden.
 fn give_back(hwnd: HWND, original: &Original) {
     show(hwnd, SW_HIDE);
+    unclip(hwnd);
     set_owner(hwnd, HWND::default());
     let state = WS_VISIBLE.0 | WS_MAXIMIZE.0 | WS_MINIMIZE.0;
     set_style(hwnd, original.style & !state);
@@ -811,6 +923,47 @@ fn post_with(hwnd: HWND, message: u32, wparam: WPARAM) {
 
 fn hwnd_of(id: WindowId) -> HWND {
     HWND(id.0 as *mut std::ffi::c_void)
+}
+
+/// Gives our window the exe's own icon (resource 1, put there by `build.rs`), at the sizes Windows
+/// asks for at the window's scale, so the small icon is the one drawn for small sizes and not a
+/// shrunk large one. eframe is told to set no icon of its own (`main.rs`).
+fn set_window_icons(host: HWND) {
+    // SAFETY: the null module name means our own exe, which stays loaded while we run.
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        tracing::warn!("no window icon: cannot find our own exe");
+        return;
+    };
+    // SAFETY: `host` is our own window.
+    let dpi = unsafe { GetDpiForWindow(host) };
+    for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        // SAFETY: plain query.
+        let size = unsafe { GetSystemMetricsForDpi(metric, dpi) };
+        // SAFETY: resource 1 of our exe, by number (MAKEINTRESOURCE). The icon is never freed: the
+        // window uses it until the app ends, and there are only two.
+        match unsafe {
+            LoadImageW(
+                Some(module.into()),
+                // A number, not an address: Windows reads values below 65536 as a resource id.
+                PCWSTR(std::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        } {
+            // SAFETY: `host` is our own window; WM_SETICON takes the icon handle as its lparam.
+            Ok(icon) => unsafe {
+                SendMessageW(
+                    host,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            },
+            Err(error) => tracing::warn!(%error, size, "no window icon"),
+        }
+    }
 }
 
 thread_local! {
