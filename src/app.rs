@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Key,
-    Layout, Margin, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui,
-    WidgetInfo, WidgetText, pos2, vec2,
+    Layout, Margin, Popup, Rect, RectAlign, Response, RichText, Role, Sense, SetOpenCommand,
+    Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, pos2, text::CCursorRange, vec2,
 };
 
-use crate::config::Config;
+use crate::config::{self, Config, RailConfig, VaultConfig};
 use crate::platform::{Backend, Original, VaultWindow, WindowBackend, WindowId};
 use crate::session::Session;
-use crate::state::{Rail, Status};
+use crate::state::{Rail, Slot, Status};
 
 // Colours from the build spec; the active name's colour is from the mockup.
 const RAIL_BACKGROUND: Color32 = Color32::from_rgb(0x15, 0x17, 0x1C);
@@ -54,6 +54,8 @@ const SLOT_HEIGHT: f32 = 52.0;
 const SLOT_RADIUS: f32 = 8.0;
 const SLOT_GAP: f32 = 6.0;
 const ACTIVE_BAR_WIDTH: f32 = 3.0;
+/// The spec's smallest height for anything to click.
+const BUTTON_HEIGHT: f32 = 44.0;
 
 const SEMIBOLD: &str = "semibold";
 
@@ -61,20 +63,51 @@ const SEMIBOLD: &str = "semibold";
 /// list, and `Mutex` lets only one of them use it at a time.
 type Attached = Arc<Mutex<Vec<(WindowId, Original)>>>;
 
-/// What the space beside the rail shows after a click on a vault that isn't running.
+/// A question about one vault, asked in the space beside the rail.
 #[derive(Clone, Copy)]
 struct Page {
     vault: usize,
+    question: Question,
     /// The vault to go back to.
     back: Option<usize>,
     /// When the user picked Open; `None` while the page still asks.
     opened: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Question {
+    /// After a click on a vault that isn't running.
+    Open,
+    /// After Remove from rail in its menu.
+    Remove,
+}
+
 #[derive(Clone, Copy)]
 enum Answer {
-    Open,
+    Yes,
     Cancel,
+}
+
+/// What the user did in the rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Pick(usize),
+    AddVault,
+    Rename(usize),
+    /// Saves the new name (`true`) or drops it.
+    FinishRename(bool),
+    /// From one place in the rail to another, next to it.
+    Move(usize, usize),
+    Remove(usize),
+    OpenConfigFolder,
+}
+
+/// A vault whose name is being edited in the rail.
+struct Renaming {
+    vault: usize,
+    text: String,
+    /// The text box has had its first frame, which selects the text and takes the focus.
+    started: bool,
 }
 
 pub struct VaultRailApp {
@@ -86,8 +119,13 @@ pub struct VaultRailApp {
     rail: Rail,
     /// Logical pixels.
     rail_width: f32,
+    /// Where the vault list is saved.
+    config_path: PathBuf,
     notice: Option<String>,
     page: Option<Page>,
+    renaming: Option<Renaming>,
+    /// Where the menu of the rail itself opened, from top.
+    rail_menu_at: f32,
     changes: Receiver<Vec<VaultWindow>>,
 }
 
@@ -95,6 +133,7 @@ impl VaultRailApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: Config,
+        config_path: PathBuf,
         notice: Option<String>,
         mut session: Session,
     ) -> anyhow::Result<Self> {
@@ -133,8 +172,11 @@ impl VaultRailApp {
             session,
             rail: Rail::new(config.vaults),
             rail_width: config.rail.width,
+            config_path,
             notice,
             page: None,
+            renaming: None,
+            rail_menu_at: 0.0,
             changes,
         })
     }
@@ -156,7 +198,10 @@ impl VaultRailApp {
             let user_is_there = self.backend.is_foreground(window);
             let attached = self.attach(index, window);
             let (wanted, free) = match self.page {
-                Some(page) => (page.vault == index, false),
+                Some(page) => (
+                    page.vault == index && page.question == Question::Open,
+                    false,
+                ),
                 None => (false, self.rail.active.is_none()),
             };
             if attached && (wanted || free || user_is_there) {
@@ -184,11 +229,37 @@ impl VaultRailApp {
         }
     }
 
+    fn act(&mut self, action: Action) {
+        if !matches!(action, Action::FinishRename(_)) {
+            self.notice = None;
+        }
+        match action {
+            Action::Pick(index) => self.pick(index),
+            Action::AddVault => self.add_vault(),
+            Action::Rename(index) => {
+                self.renaming = Some(Renaming {
+                    vault: index,
+                    text: self.rail.slots[index].name.clone(),
+                    started: false,
+                });
+            }
+            Action::FinishRename(keep) => self.finish_rename(keep),
+            Action::Move(from, to) => self.move_vault(from, to),
+            Action::Remove(index) => self.ask(index, Question::Remove),
+            Action::OpenConfigFolder => {
+                let folder = self.config_path.parent().unwrap_or(&self.config_path);
+                if let Err(error) = self.backend.open_folder(folder) {
+                    tracing::error!("{error:#}");
+                    self.notice = Some("Can't open the config folder.".to_owned());
+                }
+            }
+        }
+    }
+
     /// A click on a vault: shows it beside the rail, ready to type in, or asks to open it.
     fn pick(&mut self, index: usize) {
-        self.notice = None;
         let Some(window) = self.rail.slots[index].window else {
-            self.ask(index);
+            self.ask(index, Question::Open);
             return;
         };
         // Attaching can have failed when the vault opened, so try again.
@@ -197,10 +268,11 @@ impl VaultRailApp {
         }
     }
 
-    /// Puts the Open / Cancel page where the vault was. A page, because the vault would cover
-    /// anything drawn over it.
-    fn ask(&mut self, index: usize) {
-        if self.page.is_some_and(|page| page.vault == index) {
+    /// Puts a question where the vault was. A page, because the vault would cover anything drawn
+    /// over it.
+    fn ask(&mut self, index: usize, question: Question) {
+        let asked = |page: Page| page.vault == index && page.question == question;
+        if self.page.is_some_and(asked) {
             return;
         }
         let back = match self.page {
@@ -210,19 +282,28 @@ impl VaultRailApp {
         self.show(None);
         self.page = Some(Page {
             vault: index,
+            question,
             back,
             opened: None,
         });
     }
 
     fn answer(&mut self, answer: Answer) {
+        let Some(page) = self.page else {
+            return;
+        };
+        match (answer, page.question) {
+            (Answer::Cancel, _) => self.leave_page(),
+            (Answer::Yes, Question::Remove) => self.remove_vault(page.vault),
+            (Answer::Yes, Question::Open) => self.open_vault(),
+        }
+    }
+
+    /// Asks Obsidian to open the vault on the page.
+    fn open_vault(&mut self) {
         let Some(page) = &mut self.page else {
             return;
         };
-        if let Answer::Cancel = answer {
-            self.leave_page();
-            return;
-        }
         let slot = &self.rail.slots[page.vault];
         match self.backend.launch_vault(&slot.folder) {
             Ok(()) => {
@@ -241,6 +322,138 @@ impl VaultRailApp {
     fn leave_page(&mut self) {
         let back = self.page.take().and_then(|page| page.back);
         self.show(back.filter(|index| self.rail.slots[*index].window.is_some()));
+    }
+
+    /// Asks for a folder and adds it to the rail. If the vault is open, it is attached at once.
+    fn add_vault(&mut self) {
+        // Vaults are often side by side, so start where the last one is.
+        let start = self.rail.slots.last().and_then(|slot| slot.path.parent());
+        let path = match self.backend.pick_folder(self.host, start) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!("{error:#}");
+                self.notice = Some("Can't show the folder picker.".to_owned());
+                return;
+            }
+        };
+        if let Some(refusal) = self.rail.refuse_folder(&path) {
+            self.notice = Some(refusal);
+            return;
+        }
+        let name = match path.file_name() {
+            Some(folder) => folder.to_string_lossy().into_owned(),
+            None => return, // `refuse_folder` refuses drives
+        };
+        if let Some(refusal) = self.rail.refuse_name(&name, None) {
+            self.notice = Some(format!("{refusal} Rename it, then add this folder again."));
+            return;
+        }
+        let vault = VaultConfig { name, path };
+        let mut vaults = self.rail.vaults();
+        vaults.push(vault.clone());
+        if !self.save(vaults) {
+            return;
+        }
+        tracing::info!("{}: added", vault.name);
+        self.rail.slots.push(Slot::new(vault));
+        let windows = self.backend.list_vault_windows();
+        self.take_in(&windows);
+    }
+
+    fn finish_rename(&mut self, keep: bool) {
+        let Some(renaming) = self.renaming.take() else {
+            return;
+        };
+        let index = renaming.vault;
+        let name = renaming.text.trim();
+        if keep && name != self.rail.slots[index].name {
+            if let Some(refusal) = self.rail.refuse_name(name, Some(index)) {
+                self.notice = Some(refusal);
+            } else {
+                let mut vaults = self.rail.vaults();
+                vaults[index].name = name.to_owned();
+                if self.save(vaults) {
+                    let slot = &mut self.rail.slots[index];
+                    tracing::info!("{}: renamed to {name}", slot.name);
+                    slot.name = name.to_owned();
+                }
+            }
+        }
+        self.backend.focus_vault(self.host);
+    }
+
+    /// Swaps two vaults that are next to each other.
+    fn move_vault(&mut self, from: usize, to: usize) {
+        let mut vaults = self.rail.vaults();
+        vaults.swap(from, to);
+        if self.save(vaults) {
+            self.rail.slots.swap(from, to);
+            self.renumber(|index| {
+                Some(match index {
+                    _ if index == from => to,
+                    _ if index == to => from,
+                    _ => index,
+                })
+            });
+        }
+        self.backend.focus_vault(self.host);
+    }
+
+    /// Takes a vault out of the rail. Its files are never touched, and if it is open it stays
+    /// open, as a window of its own.
+    fn remove_vault(&mut self, removed: usize) {
+        let mut vaults = self.rail.vaults();
+        vaults.remove(removed);
+        if !self.save(vaults) {
+            self.leave_page();
+            return;
+        }
+        let back = self.page.take().and_then(|page| page.back);
+        let slot = self.rail.slots.remove(removed);
+        tracing::info!("{}: removed", slot.name);
+        if let Some(window) = slot.window {
+            self.let_go(window);
+        }
+        let new_index = move |index: usize| match index.cmp(&removed) {
+            std::cmp::Ordering::Less => Some(index),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(index - 1),
+        };
+        self.renumber(new_index);
+        let back = back.and_then(new_index);
+        self.show(back.filter(|index| self.rail.slots[*index].window.is_some()));
+    }
+
+    /// Follows the vaults to their new places in the list. `None` means gone.
+    fn renumber(&mut self, new_index: impl Fn(usize) -> Option<usize>) {
+        self.rail.active = self.rail.active.and_then(&new_index);
+        self.page = self.page.and_then(|page| {
+            Some(Page {
+                vault: new_index(page.vault)?,
+                back: page.back.and_then(&new_index),
+                ..page
+            })
+        });
+        self.renaming = None;
+    }
+
+    /// Writes the vault list to `config.toml`. If that fails, nothing in the rail may change.
+    fn save(&mut self, vaults: Vec<VaultConfig>) -> bool {
+        let config = Config {
+            rail: RailConfig {
+                width: self.rail_width,
+            },
+            vaults,
+        };
+        match config::save(&self.config_path, &config) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!("{error:#}");
+                self.notice = Some("Can't save the vault list, so nothing changed.".to_owned());
+                false
+            }
+        }
     }
 
     /// Gives up on a vault that doesn't open. If it still does later, it is attached as usual.
@@ -323,6 +536,21 @@ impl VaultRailApp {
         self.change_attached(|attached| attached.retain(|(id, _)| open.contains(id)));
     }
 
+    /// Undoes `attach`: the window gets its frame, place and taskbar button back.
+    fn let_go(&mut self, window: WindowId) {
+        let original = {
+            let attached = self.attached.lock().unwrap();
+            attached
+                .iter()
+                .find(|(id, _)| *id == window)
+                .map(|(_, original)| *original)
+        };
+        if let Some(original) = original {
+            self.backend.detach(window, &original);
+            self.change_attached(|attached| attached.retain(|(id, _)| *id != window));
+        }
+    }
+
     /// Changes the list of attached windows, and saves it for the next start if it is different.
     fn change_attached(&mut self, change: impl FnOnce(&mut Vec<(WindowId, Original)>)) {
         let mut attached = self.attached.lock().unwrap();
@@ -389,7 +617,7 @@ impl VaultRailApp {
         let frame = egui::Frame::new()
             .fill(RAIL_BACKGROUND)
             .inner_margin(Margin::symmetric(12, 16));
-        let picked = egui::Panel::left("rail")
+        let actions = egui::Panel::left("rail")
             .exact_size(self.rail_width)
             .resizable(false)
             .show_separator_line(false)
@@ -401,40 +629,89 @@ impl VaultRailApp {
             .show(ui, |ui| self.draw_space(ui))
             .inner;
 
-        if let Some(index) = picked {
-            self.pick(index);
-        } else if let Some(answer) = answer {
+        let acted = !actions.is_empty();
+        for action in actions {
+            self.act(action);
+        }
+        if let Some(answer) = answer.filter(|_| !acted) {
             self.answer(answer);
         }
-        if picked.is_some() || answer.is_some() {
+        if acted || answer.is_some() {
             ui.ctx().request_repaint(); // what was drawn above is out of date
         }
-        // A click beside the slots leaves the user typing where they were.
-        if ui.input(|input| input.pointer.primary_released()) {
+        // A click beside the slots leaves the user typing where they were. Not while a name is
+        // being typed here, or a menu is open.
+        let typing_here = self.renaming.is_some() || Popup::is_any_open(ui.ctx());
+        if !typing_here && ui.input(|input| input.pointer.primary_released()) {
             self.backend.focus_vault(self.host);
         }
     }
 
-    /// Draws the rail and returns the vault that was clicked.
-    fn draw_rail(&self, ui: &mut Ui) -> Option<usize> {
+    /// Draws the rail and returns what the user did there, in order. Usually that is one thing,
+    /// but a click on a vault while another is renamed also ends the renaming.
+    fn draw_rail(&mut self, ui: &mut Ui) -> Vec<Action> {
         let height = ui.ctx().content_rect().y_range();
         ui.painter()
             .vline(self.rail_width - 0.5, height, Stroke::new(1.0, RAIL_BORDER));
-
         ui.spacing_mut().item_spacing.y = SLOT_GAP;
+
+        // First, so that everything drawn later is on top of it and gets its own clicks. Tab skips
+        // it: its menu is only for the mouse, and the vaults' menus have the same items.
+        let id = ui.scope_id().with("rail");
+        let background = ui.interact(ui.max_rect(), id, Sense::CLICK);
+        let mut actions: Vec<Action> = self.rail_menu(&background).into_iter().collect();
+
         header(ui);
         if let Some(notice) = &self.notice {
             ui.label(RichText::new(notice).size(13.0).color(TEXT));
         }
-        let mut picked = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (index, slot) in self.rail.slots.iter().enumerate() {
-                if slot_row(ui, &slot.name, self.rail.status(index)).clicked() {
-                    picked = Some(index);
+        // The Add vault button comes after the vaults, also for Tab, but is kept at the bottom.
+        let below_vaults = BUTTON_HEIGHT + 2.0 * SLOT_GAP;
+        let count = self.rail.slots.len();
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - below_vaults).max(0.0))
+            .show(ui, |ui| {
+                for (index, slot) in self.rail.slots.iter().enumerate() {
+                    if let Some(renaming) = self.renaming.as_mut().filter(|r| r.vault == index) {
+                        if let Some(keep) = rename_row(ui, renaming) {
+                            // First, before what ended it: renaming goes by place in the list.
+                            actions.insert(0, Action::FinishRename(keep));
+                        }
+                        continue;
+                    }
+                    let response = slot_row(ui, &slot.name, self.rail.status(index));
+                    if response.clicked() {
+                        actions.push(Action::Pick(index));
+                    }
+                    actions.extend(slot_menu(&response, index, count));
                 }
+            });
+        ui.add_space((ui.available_height() - BUTTON_HEIGHT - SLOT_GAP).max(0.0));
+        if add_button(ui).clicked() {
+            actions.push(Action::AddVault);
+        }
+        actions
+    }
+
+    /// The menu of the rail itself, from a right-click beside the vaults.
+    fn rail_menu(&mut self, background: &Response) -> Option<Action> {
+        if background.secondary_clicked()
+            && let Some(at) = background.interact_pointer_pos()
+        {
+            self.rail_menu_at = at.y;
+        }
+        // Placed at the rail's left edge, so that it never reaches the vault beside the rail.
+        let left = background.rect.left();
+        let popup = Popup::menu(background)
+            .open_memory(menu_command(background))
+            .at_position(pos2(left, self.rail_menu_at))
+            .width(background.rect.width());
+        menu_items(popup, |ui| {
+            if menu_item(ui, "Add vault…", true) {
+                return Some(Action::AddVault);
             }
-        });
-        picked
+            menu_item(ui, "Open config folder", true).then_some(Action::OpenConfigFolder)
+        })
     }
 
     /// The space beside the rail, drawn only while no vault covers it.
@@ -443,8 +720,8 @@ impl VaultRailApp {
             return None;
         }
         if let Some(page) = self.page {
-            let name = &self.rail.slots[page.vault].name;
-            return open_page(ui, name, page.opened.is_some());
+            let slot = &self.rail.slots[page.vault];
+            return question_page(ui, page, &slot.name, slot.window.is_some());
         }
         self.draw_empty_space(ui);
         None
@@ -453,10 +730,7 @@ impl VaultRailApp {
     /// Says what to do next.
     fn draw_empty_space(&self, ui: &mut Ui) {
         let (title, next) = if self.rail.slots.is_empty() {
-            (
-                "No vaults yet",
-                "Add them to config.toml, then start Vault Rail again.",
-            )
+            ("No vaults yet", "Add one with Add vault on the left.")
         } else if self.rail.slots.iter().all(|slot| slot.window.is_none()) {
             (
                 "None of your vaults is open",
@@ -473,18 +747,29 @@ impl VaultRailApp {
     }
 }
 
-/// The card that asks to open a vault, and then says that it is on its way.
-fn open_page(ui: &mut Ui, name: &str, opening: bool) -> Option<Answer> {
-    let (title, text) = if opening {
-        (
+/// The card that asks about a vault. After Open it says that the vault is on its way.
+fn question_page(ui: &mut Ui, page: Page, name: &str, running: bool) -> Option<Answer> {
+    let opening = page.opened.is_some();
+    let (title, text, yes) = match page.question {
+        Question::Open if opening => (
             format!("Opening {name}…"),
             "Obsidian can take a few seconds.",
-        )
-    } else {
-        (
+            None,
+        ),
+        Question::Open => (
             format!("{name} isn't running. Open it now?"),
             "Opens the vault in Obsidian, here beside the rail.",
-        )
+            Some("Open"),
+        ),
+        Question::Remove => (
+            format!("Remove {name} from the rail?"),
+            if running {
+                "Its files stay as they are, and it stays open in a window of its own."
+            } else {
+                "Its files stay as they are. Add vault brings it back."
+            },
+            Some("Remove"),
+        ),
     };
     let card = egui::Frame::new()
         .fill(CARD_FILL)
@@ -492,7 +777,7 @@ fn open_page(ui: &mut Ui, name: &str, opening: bool) -> Option<Answer> {
         .corner_radius(12)
         .inner_margin(CARD_PADDING);
     // An `Area` is placed by its centre, so the card stays in the middle with any length of name.
-    egui::Area::new(egui::Id::unique(("open page", name, opening)))
+    egui::Area::new(egui::Id::unique(("page", name, page.question, opening)))
         .pivot(Align2::CENTER_CENTER)
         .fixed_pos(ui.max_rect().center())
         .fade_in(false)
@@ -502,13 +787,11 @@ fn open_page(ui: &mut Ui, name: &str, opening: bool) -> Option<Answer> {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 ui.label(RichText::new(title).font(semibold(18.0)).color(CARD_TITLE));
                 ui.label(RichText::new(text).size(13.0).color(CARD_TEXT));
-                if opening {
-                    return None;
-                }
+                let yes = yes?;
                 ui.add_space(14.0);
-                let row = vec2(ui.available_width(), 44.0);
+                let row = vec2(ui.available_width(), BUTTON_HEIGHT);
                 let layout = Layout::right_to_left(Align::Center);
-                ui.allocate_ui_with_layout(row, layout, open_and_cancel)
+                ui.allocate_ui_with_layout(row, layout, |ui| yes_and_cancel(ui, yes))
                     .inner
             })
             .inner
@@ -516,26 +799,163 @@ fn open_page(ui: &mut Ui, name: &str, opening: bool) -> Option<Answer> {
         .inner
 }
 
-fn open_and_cancel(ui: &mut Ui) -> Option<Answer> {
-    let text = RichText::new("Open")
+fn yes_and_cancel(ui: &mut Ui, yes: &str) -> Option<Answer> {
+    let text = RichText::new(yes)
         .font(semibold(14.0))
         .color(Color32::WHITE);
-    let open = card_button(ui, text, [PRIMARY, PRIMARY_HOVER], Stroke::NONE);
+    let yes = card_button(ui, text, [PRIMARY, PRIMARY_HOVER], Stroke::NONE);
     let text = RichText::new("Cancel").size(14.0).color(CANCEL_TEXT);
     let border = Stroke::new(1.0, CANCEL_BORDER);
     let cancel = card_button(ui, text, [CARD_FILL, CANCEL_HOVER], border);
 
-    // Enter presses the button with the focus, so this makes Open the one it presses.
+    // Enter presses the button with the focus, so this makes Yes the one it presses.
     if ui.memory(|memory| memory.focused().is_none()) {
-        open.request_focus();
+        yes.request_focus();
     }
     if cancel.clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
         Some(Answer::Cancel)
-    } else if open.clicked() {
-        Some(Answer::Open)
+    } else if yes.clicked() {
+        Some(Answer::Yes)
     } else {
         None
     }
+}
+
+/// What a right-click, the Menu key or Shift+F10 on `response` does to its menu. A left click
+/// closes it.
+fn menu_command(response: &Response) -> Option<SetOpenCommand> {
+    let key = response.has_focus()
+        && response.ctx.input(|input| {
+            input.key_pressed(Key::Menu) || input.modifiers.shift && input.key_pressed(Key::F10)
+        });
+    if response.secondary_clicked() || key {
+        Some(SetOpenCommand::Bool(true))
+    } else if response.clicked() {
+        Some(SetOpenCommand::Bool(false))
+    } else {
+        None
+    }
+}
+
+/// Shows a menu below its anchor, or above it near the bottom; never to the side, where the vault
+/// would cover it.
+fn menu_items(popup: Popup, items: impl FnOnce(&mut Ui) -> Option<Action>) -> Option<Action> {
+    let frame = egui::Frame::new()
+        .fill(CARD_FILL)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(SLOT_RADIUS)
+        .inner_margin(4);
+    popup
+        .align(RectAlign::BOTTOM_START)
+        .align_alternatives(&[RectAlign::TOP_START])
+        .frame(frame)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            items(ui)
+        })
+        .and_then(|shown| shown.inner)
+}
+
+/// One line of a menu; true when it was chosen.
+fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
+    let text = RichText::new(text).size(14.0).color(TEXT);
+    let button = egui::Button::new(text).min_size(vec2(ui.available_width(), BUTTON_HEIGHT));
+    let response = ui.add_enabled(enabled, button);
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// A vault's right-click menu.
+fn slot_menu(slot: &Response, index: usize, count: usize) -> Option<Action> {
+    let popup = Popup::menu(slot)
+        .open_memory(menu_command(slot))
+        .width(slot.rect.width())
+        .gap(4.0);
+    menu_items(popup, |ui| {
+        let mut chosen = None;
+        if menu_item(ui, "Rename", true) {
+            chosen = Some(Action::Rename(index));
+        }
+        if menu_item(ui, "Move up", index > 0) {
+            chosen = Some(Action::Move(index, index - 1));
+        }
+        if menu_item(ui, "Move down", index + 1 < count) {
+            chosen = Some(Action::Move(index, index + 1));
+        }
+        if menu_item(ui, "Remove from rail", true) {
+            chosen = Some(Action::Remove(index));
+        }
+        ui.separator();
+        if menu_item(ui, "Open config folder", true) {
+            chosen = Some(Action::OpenConfigFolder);
+        }
+        chosen
+    })
+}
+
+/// A vault's name as a text box. Returns `Some(true)` for Enter or a click elsewhere, which keep
+/// the new name, and `Some(false)` for Escape.
+fn rename_row(ui: &mut Ui, renaming: &mut Renaming) -> Option<bool> {
+    let edit = egui::TextEdit::singleline(&mut renaming.text)
+        .font(semibold(14.0))
+        .text_color(TEXT)
+        .hint_text("Vault name")
+        .char_limit(100)
+        .min_size(vec2(ui.available_width(), SLOT_HEIGHT))
+        .align(Align2::LEFT_CENTER)
+        .margin(Margin::symmetric(10, 0));
+    let mut output = edit.show(ui);
+    if !renaming.started {
+        // Selected, so that typing replaces the old name.
+        renaming.started = true;
+        output.response.request_focus();
+        let all = CCursorRange::select_all_str(&renaming.text);
+        output.state.cursor.set_char_range(Some(all));
+        output.state.store(ui.ctx(), output.response.id);
+        return None;
+    }
+    if output.response.lost_focus() {
+        return Some(!ui.input(|input| input.key_pressed(Key::Escape)));
+    }
+    None
+}
+
+/// The Add vault button at the bottom of the rail: dashed border, plus sign, 44 px tall.
+fn add_button(ui: &mut Ui) -> Response {
+    let size = vec2(ui.available_width(), BUTTON_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add vault"));
+
+    let painter = ui.painter();
+    let color = if response.hovered() { TEXT } else { MUTED_TEXT };
+    if response.hovered() {
+        painter.rect_filled(rect, SLOT_RADIUS, HOVER_FILL);
+    }
+    let edge = rect.shrink(0.5);
+    let corners = [
+        edge.left_top(),
+        edge.right_top(),
+        edge.right_bottom(),
+        edge.left_bottom(),
+        edge.left_top(),
+    ];
+    let border = Stroke::new(1.0, NOT_RUNNING_RING);
+    painter.extend(egui::Shape::dashed_line(&corners, border, 4.0, 3.0));
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, ACCENT);
+        painter.rect_stroke(rect, SLOT_RADIUS, ring, StrokeKind::Outside);
+    }
+
+    let text = painter.layout_no_wrap("Add vault".to_owned(), semibold(14.0), color);
+    // The plus sign is 10 px wide with 8 px before the text; both are centred together.
+    let left = rect.center().x - (10.0 + 8.0 + text.size().x) / 2.0;
+    let plus = pos2(left + 5.0, rect.center().y);
+    let line = Stroke::new(1.5, color);
+    painter.line_segment([plus - vec2(5.0, 0.0), plus + vec2(5.0, 0.0)], line);
+    painter.line_segment([plus - vec2(0.0, 5.0), plus + vec2(0.0, 5.0)], line);
+    let text_top = rect.center().y - text.size().y / 2.0;
+    painter.galley(pos2(left + 18.0, text_top), text, color);
+
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// `fills` are the colours at rest and under the mouse.
@@ -705,6 +1125,8 @@ mod tests {
             });
             let ctx = egui::Context::default();
             install_fonts(&ctx);
+            // Time stands still in these tests, so a menu would stay faded in forever.
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
             let app = VaultRailApp {
                 backend: Backend,
                 host: WindowId(0),
@@ -712,8 +1134,11 @@ mod tests {
                 session: crate::session::start(&folder).unwrap().unwrap(),
                 rail: Rail::new(vaults.collect()),
                 rail_width: 208.0,
+                config_path: folder.join("config.toml"),
                 notice: None,
                 page: None,
+                renaming: None,
+                rail_menu_at: 0.0,
                 changes: channel().1,
             };
             let mut screen = Self { ctx, app, folder };
@@ -743,29 +1168,75 @@ mod tests {
         }
 
         fn click(&mut self, text: &str) {
+            self.click_with(text, PointerButton::Primary);
+        }
+
+        fn right_click(&mut self, text: &str) {
+            self.click_with(text, PointerButton::Secondary);
+        }
+
+        fn click_with(&mut self, text: &str, button: PointerButton) {
             let pos = self.find(text).expect(text);
-            let button = |pressed| Event::PointerButton {
+            self.click_at(pos, button);
+        }
+
+        fn click_at(&mut self, pos: Pos2, button: PointerButton) {
+            let event = |pressed| Event::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button,
                 pressed,
                 modifiers: Modifiers::NONE,
             };
             self.frame(vec![Event::PointerMoved(pos)]);
-            self.frame(vec![button(true)]);
-            self.frame(vec![button(false)]);
+            self.frame(vec![event(true)]);
+            self.frame(vec![event(false)]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![]); // a new text box takes the focus in its first frame
+            self.frame(vec![Event::Text(text.to_owned())]);
         }
 
         /// Where a text is on the screen, if it is there.
         fn find(&mut self, text: &str) -> Option<Pos2> {
+            self.find_rect(text).map(|rect| rect.center())
+        }
+
+        fn find_rect(&mut self, text: &str) -> Option<Rect> {
             self.frame(vec![]); // egui measures a new card first, and shows it in the next frame
             let output = self.frame(vec![]);
             let mut shapes = output.shapes.iter();
             shapes.find_map(|clipped| match &clipped.shape {
                 Shape::Text(shape) if shape.galley.text() == text => {
-                    Some(shape.visual_bounding_rect().center())
+                    Some(shape.visual_bounding_rect())
                 }
                 _ => None,
             })
+        }
+
+        /// The rectangles filled with a colour, such as a menu's background.
+        fn filled(&mut self, color: Color32) -> Vec<Rect> {
+            let output = self.frame(vec![]);
+            let mut rects = Vec::new();
+            for clipped in &output.shapes {
+                if let Shape::Rect(shape) = &clipped.shape
+                    && shape.fill == color
+                {
+                    rects.push(shape.rect);
+                }
+            }
+            rects
+        }
+
+        fn names(&self) -> Vec<&str> {
+            self.app.rail.slots.iter().map(|slot| &*slot.name).collect()
+        }
+
+        /// The vault names in the saved config file.
+        fn saved(&self) -> Vec<String> {
+            let (config, notice) = crate::config::load(&self.app.config_path);
+            assert_eq!(notice, None);
+            config.vaults.into_iter().map(|vault| vault.name).collect()
         }
     }
 
@@ -835,6 +1306,172 @@ mod tests {
             assert!(screen.find(question).is_none(), "{cancel}");
             assert!(screen.app.page.is_none(), "{cancel} must not open it");
         }
+    }
+
+    /// The rail ends here; anything to the right of it would be under the vault.
+    const RAIL_EDGE: f32 = 208.0;
+
+    #[test]
+    fn menus_stay_inside_the_rail() {
+        let mut screen = Screen::new("menu", &["Claude", "Books"]);
+        screen.right_click("Books");
+        for item in ["Rename", "Move up", "Move down", "Remove from rail"] {
+            assert!(screen.find(item).is_some(), "{item}");
+        }
+        let menus = screen.filled(CARD_FILL);
+        assert_eq!(menus.len(), 1, "one menu");
+        let menu = menus[0];
+        assert!(menu.left() >= 0.0 && menu.right() <= RAIL_EDGE, "{menu:?}");
+        assert!(
+            menu.top() > screen.find("Books").unwrap().y,
+            "below the vault"
+        );
+
+        // A left click closes it; a right-click beside the vaults opens the rail's own menu.
+        screen.click("Claude");
+        assert!(screen.find("Rename").is_none());
+        screen.click_at(pos2(100.0, 600.0), PointerButton::Secondary);
+        let item = screen.find("Add vault…").unwrap();
+        assert!(screen.find("Rename").is_none());
+        let menus = screen.filled(CARD_FILL); // Claude's Open card is there too now
+        let menu = menus.iter().find(|menu| menu.contains(item)).unwrap();
+        assert!(menu.left() >= 0.0 && menu.right() <= RAIL_EDGE, "{menu:?}");
+    }
+
+    #[test]
+    fn the_menu_key_opens_a_vaults_menu() {
+        let mut screen = Screen::new("menu key", &["Claude"]);
+        screen.press(Key::Tab);
+        screen.press(Key::Menu);
+        assert!(screen.find("Rename").is_some());
+        screen.press(Key::Escape);
+        assert!(screen.find("Rename").is_none());
+    }
+
+    #[test]
+    fn rename_saves_a_new_name_and_refuses_a_taken_one() {
+        let mut screen = Screen::new("rename", &["Claude", "Books"]);
+        screen.right_click("Books");
+        screen.click("Rename");
+        screen.type_text("Reading"); // the old name is selected, so this replaces it
+        screen.press(Key::Enter);
+        assert_eq!(screen.names(), ["Claude", "Reading"]);
+        assert_eq!(screen.saved(), ["Claude", "Reading"]);
+        assert!(screen.app.renaming.is_none());
+
+        screen.right_click("Reading");
+        screen.click("Rename");
+        screen.type_text("CLAUDE");
+        screen.press(Key::Enter);
+        assert_eq!(screen.names(), ["Claude", "Reading"]);
+        assert!(
+            screen
+                .app
+                .notice
+                .as_ref()
+                .unwrap()
+                .contains("already called Claude")
+        );
+
+        screen.right_click("Reading");
+        screen.click("Rename");
+        screen.type_text("Other");
+        screen.press(Key::Escape);
+        assert_eq!(screen.names(), ["Claude", "Reading"]);
+        assert_eq!(screen.saved(), ["Claude", "Reading"]);
+
+        // A click on another vault keeps the new name, as in Explorer, and still picks that vault.
+        screen.right_click("Reading");
+        screen.click("Rename");
+        screen.type_text("Books");
+        screen.click("Claude");
+        assert_eq!(screen.saved(), ["Claude", "Books"]);
+        assert!(screen.app.renaming.is_none());
+        assert!(screen.find("Claude isn't running. Open it now?").is_some());
+    }
+
+    #[test]
+    fn moving_a_vault_saves_the_order_and_keeps_the_one_on_show() {
+        let mut screen = Screen::new("move", &["Claude", "Books", "Art"]);
+        screen.app.rail.slots[1].window = Some(WindowId(1));
+        screen.app.rail.active = Some(1);
+        screen.right_click("Claude");
+        screen.click("Move up"); // the first can't go up
+        assert_eq!(screen.names(), ["Claude", "Books", "Art"]);
+
+        screen.right_click("Claude");
+        screen.click("Move down");
+        assert_eq!(screen.names(), ["Books", "Claude", "Art"]);
+        assert_eq!(screen.saved(), ["Books", "Claude", "Art"]);
+        assert_eq!(screen.app.rail.active, Some(0), "Books is still on show");
+
+        screen.right_click("Art");
+        screen.click("Move up");
+        assert_eq!(screen.saved(), ["Books", "Art", "Claude"]);
+    }
+
+    #[test]
+    fn remove_asks_first_and_never_needs_the_files() {
+        let mut screen = Screen::new("remove", &["Claude", "Books", "Art"]);
+        let question = "Remove Books from the rail?";
+        screen.right_click("Books");
+        screen.click("Remove from rail");
+        assert!(screen.find(question).is_some());
+        screen.click("Cancel");
+        assert_eq!(screen.names(), ["Claude", "Books", "Art"]);
+
+        screen.right_click("Books");
+        screen.click("Remove from rail");
+        screen.click("Remove");
+        assert_eq!(screen.names(), ["Claude", "Art"]);
+        assert_eq!(screen.saved(), ["Claude", "Art"]);
+        assert!(screen.find(question).is_none());
+        assert!(screen.app.page.is_none());
+    }
+
+    #[test]
+    fn pages_and_the_vault_on_show_follow_a_removal() {
+        let mut screen = Screen::new("renumber", &["Claude", "Books", "Art"]);
+        screen.app.rail.active = Some(2);
+        screen.app.page = Some(Page {
+            vault: 2,
+            question: Question::Open,
+            back: Some(1),
+            opened: None,
+        });
+        screen.app.renumber(|index| [Some(0), None, Some(1)][index]);
+        assert_eq!(screen.app.rail.active, Some(1));
+        let page = screen.app.page.unwrap();
+        assert_eq!((page.vault, page.back), (1, None));
+        screen.app.renumber(|index| [None, Some(0)][index]);
+        assert!(screen.app.page.is_some());
+        screen.app.renumber(|_| None);
+        assert!(screen.app.page.is_none());
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_changes_nothing() {
+        let mut screen = Screen::new("unsaved", &["Claude", "Books"]);
+        screen.app.config_path = screen.folder.join("missing").join("config.toml");
+        screen.right_click("Claude");
+        screen.click("Move down");
+        assert_eq!(screen.names(), ["Claude", "Books"]);
+        assert!(screen.app.notice.as_ref().unwrap().contains("Can't save"));
+
+        screen.right_click("Books");
+        screen.click("Remove from rail");
+        screen.click("Remove");
+        assert_eq!(screen.names(), ["Claude", "Books"]);
+        assert!(screen.app.page.is_none());
+    }
+
+    #[test]
+    fn the_empty_rail_points_to_add_vault() {
+        let mut screen = Screen::new("no vaults", &[]);
+        assert!(screen.find("Add one with Add vault on the left.").is_some());
+        let button = screen.find_rect("Add vault").unwrap();
+        assert!(button.right() <= RAIL_EDGE);
+        assert!(button.bottom() > 700.0, "at the bottom of the rail");
     }
 
     #[test]

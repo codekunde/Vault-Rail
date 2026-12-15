@@ -1,14 +1,18 @@
-//! Loading `config.toml`. Saving comes in milestone 6.
+//! Loading and saving `config.toml`.
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// What every saved file starts with. Saving writes the file anew, so comments don't survive.
+const HEADER: &str = "# Vault Rail's settings. Vault Rail rewrites this file when you add, rename, move\n\
+                      # or remove a vault, so edit it only while Vault Rail is closed.\n\n";
 
 /// Unknown keys are refused, so a typo such as `[[vaults]]` is reported, not silently ignored.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub rail: RailConfig,
@@ -17,7 +21,7 @@ pub struct Config {
     pub vaults: Vec<VaultConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RailConfig {
     /// Logical pixels.
@@ -30,11 +34,16 @@ impl Default for RailConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultConfig {
     pub name: String,
     pub path: PathBuf,
+}
+
+/// Display names are compared like this: window matching relies on them, and it ignores case.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 /// `%APPDATA%\VaultRail\config.toml` on Windows.
@@ -67,6 +76,24 @@ pub fn load(path: &Path) -> (Config, Option<String>) {
         }
     };
     (Config::default(), Some(notice.to_owned()))
+}
+
+/// Writes the config so that a crash or a full disk never leaves half a file: first to
+/// `config.toml.tmp`, then that takes the old file's place in one step.
+pub fn save(path: &Path, config: &Config) -> anyhow::Result<()> {
+    let text = format!("{HEADER}{}", toml::to_string(config)?);
+    let temp = path.with_extension("toml.tmp");
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all() // on the disk, not only in Windows' cache, before the swap
+    };
+    if let Err(error) = write() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("cannot write {}", temp.display()));
+    }
+    // On Windows this replaces the old file in one step.
+    std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))
 }
 
 fn parse(text: &str) -> anyhow::Result<Config> {
@@ -151,6 +178,45 @@ mod tests {
         let (config, notice) = load(&folder.join("config.toml"));
         assert!(config.vaults.is_empty());
         assert_eq!(notice, None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_saved_file_loads_the_same_and_replaces_the_old_one() {
+        let folder = test_folder("save");
+        let path = folder.join("config.toml");
+        std::fs::write(&path, GOOD).unwrap();
+        let (mut config, _) = load(&path);
+        config.vaults.swap(0, 1);
+        config.vaults[0].name = "Art & \"ideas\"".to_owned();
+        save(&path, &config).unwrap();
+
+        let (again, notice) = load(&path);
+        assert_eq!(notice, None);
+        assert_eq!(again.rail.width, 220.0);
+        let vaults: Vec<_> = again.vaults.iter().map(|v| (&*v.name, &v.path)).collect();
+        assert_eq!(
+            vaults,
+            [
+                ("Art & \"ideas\"", &PathBuf::from(r"D:\Obsidian\Creative")),
+                ("Second Brain", &PathBuf::from(r"D:\Obsidian\Second_Brain")),
+            ]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Vault Rail's settings."), "{text}");
+        assert!(!folder.join("config.toml.tmp").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_old_file() {
+        let folder = test_folder("save-fails");
+        let path = folder.join("config.toml");
+        std::fs::write(&path, GOOD).unwrap();
+        // A folder where the temporary file should go makes the first step fail.
+        std::fs::create_dir(folder.join("config.toml.tmp")).unwrap();
+        assert!(save(&path, &Config::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), GOOD);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

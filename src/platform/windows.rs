@@ -7,21 +7,31 @@
 //! Keeping it in the right place is our job, see `follow`.
 
 use std::cell::{Cell, OnceCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+    IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SetWindowSubclass,
+    ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
@@ -39,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{BOOL, HSTRING, Owned, PWSTR, w};
+use windows::core::{BOOL, HRESULT, HSTRING, Owned, PWSTR, w};
 
 use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app, vault_link};
 
@@ -128,15 +138,52 @@ impl WindowBackend for WindowsBackend {
     }
 
     fn launch_vault(&self, folder: &str) -> anyhow::Result<()> {
-        let link = HSTRING::from(vault_link(folder));
-        // SAFETY: both strings end with a zero and outlive the call.
-        let result = unsafe { ShellExecuteW(None, w!("open"), &link, None, None, SW_SHOWNORMAL) };
-        // An old call: it returns a number, and everything up to 32 is an error.
-        let code = result.0 as isize;
-        if code <= 32 {
-            bail!("Windows can't open obsidian:// links (error {code})");
+        shell_open(&HSTRING::from(vault_link(folder)))
+            .context("Windows can't open obsidian:// links")
+    }
+
+    fn pick_folder(&self, host: WindowId, start: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+        let _com = Com::enter();
+        // SAFETY: asks Windows for its own folder picker; the result is checked.
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+                .context("Windows has no folder picker")?;
+        // SAFETY: the dialog is valid until it is dropped, and every string outlives its call.
+        unsafe {
+            let options = dialog.GetOptions()?;
+            dialog
+                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            dialog.SetTitle(w!("Add a vault: pick its folder"))?;
+            dialog.SetOkButtonLabel(w!("Add vault"))?;
+            if let Some(start) = start.filter(|folder| folder.is_dir()) {
+                let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(start), None)?;
+                dialog.SetFolder(&item)?;
+            }
         }
-        Ok(())
+        // Runs its own message loop until the user is done; our window is disabled meanwhile.
+        // SAFETY: `host` is our own window.
+        match unsafe { dialog.Show(Some(hwnd_of(host))) } {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error).context("the folder picker failed"),
+        }
+        // SAFETY: after `Show` succeeded there is a result. Windows allocates the text, so it is
+        // copied and then freed with the call that goes with it.
+        let path = unsafe {
+            let item = dialog.GetResult()?;
+            let text = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = text.to_string();
+            CoTaskMemFree(Some(text.0.cast()));
+            path?
+        };
+        Ok(Some(PathBuf::from(path)))
+    }
+
+    fn open_folder(&self, folder: &Path) -> anyhow::Result<()> {
+        shell_open(&HSTRING::from(folder))
+            .with_context(|| format!("cannot open {}", folder.display()))
     }
 
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId> {
@@ -296,6 +343,45 @@ impl WindowBackend for WindowsBackend {
                 tracing::warn!("a vault did not close; showing it as a window of its own");
                 self.detach(*vault, original);
             }
+        }
+    }
+}
+
+/// Opens a link, file or folder as a double-click in Explorer would.
+fn shell_open(target: &HSTRING) -> anyhow::Result<()> {
+    // SAFETY: both strings end with a zero and outlive the call.
+    let result = unsafe { ShellExecuteW(None, w!("open"), target, None, None, SW_SHOWNORMAL) };
+    // An old call: it returns a number, and everything up to 32 is an error.
+    let code = result.0 as isize;
+    if code <= 32 {
+        bail!("ShellExecute error {code}");
+    }
+    Ok(())
+}
+
+/// COM, which the folder picker needs, set up for this thread for as long as this lives.
+struct Com {
+    started: bool,
+}
+
+impl Com {
+    fn enter() -> Self {
+        // eframe has usually set it up already, which also counts as a success and must be undone
+        // like one. A thread set up the other way gives an error; the picker then fails, and says so.
+        // SAFETY: no conditions; `drop` undoes it.
+        let result =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            started: result.is_ok(),
+        }
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.started {
+            // SAFETY: matches the successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
         }
     }
 }

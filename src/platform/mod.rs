@@ -3,6 +3,8 @@
 //! The rest of the app only sees the `WindowBackend` trait and the plain types below. Each OS
 //! has its own module, and only the one for the OS being built is compiled.
 
+use std::path::{Path, PathBuf};
+
 use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,13 @@ pub trait WindowBackend {
     /// Asks Obsidian to open a vault, by the name of its folder, and starts Obsidian if needed.
     /// Returns at once; the window turns up later through `subscribe`, if it does.
     fn launch_vault(&self, folder: &str) -> anyhow::Result<()>;
+
+    /// Asks the user for a folder, starting in `start` if it exists. Waits until they pick one
+    /// (`Some`) or cancel (`None`); our window can't be used meanwhile.
+    fn pick_folder(&self, host: WindowId, start: Option<&Path>) -> anyhow::Result<Option<PathBuf>>;
+
+    /// Opens a folder in the system's file manager.
+    fn open_folder(&self, folder: &Path) -> anyhow::Result<()>;
 
     /// The id of one of our own windows.
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId>;

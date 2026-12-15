@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
         "Vault Rail",
         options,
         Box::new(|cc| {
-            let app = app::VaultRailApp::new(cc, config, notice, session)?;
+            let app = app::VaultRailApp::new(cc, config, config_path, notice, session)?;
             Ok(Box::new(app))
         }),
     )

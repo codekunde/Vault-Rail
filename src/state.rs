@@ -1,6 +1,8 @@
 //! The vault list and the live status of each vault.
 
-use crate::config::VaultConfig;
+use std::path::{Path, PathBuf};
+
+use crate::config::{VaultConfig, same_name};
 use crate::platform::{VaultWindow, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +29,20 @@ pub struct Slot {
     pub name: String,
     /// The vault's folder name, which is what Obsidian itself puts in its window titles.
     pub folder: String,
+    pub path: PathBuf,
     /// The vault's main window. A note popped out of Obsidian is a window of its own.
     pub window: Option<WindowId>,
+}
+
+impl Slot {
+    pub fn new(vault: VaultConfig) -> Self {
+        Self {
+            name: vault.name.trim().to_owned(),
+            folder: folder_name(&vault.path),
+            path: vault.path,
+            window: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -40,21 +54,65 @@ pub struct Rail {
 
 impl Rail {
     pub fn new(vaults: Vec<VaultConfig>) -> Self {
-        let slots = vaults
-            .into_iter()
-            .map(|vault| Slot {
-                name: vault.name.trim().to_owned(),
-                folder: match vault.path.file_name() {
-                    Some(folder) => folder.to_string_lossy().into_owned(),
-                    None => String::new(),
-                },
-                window: None,
-            })
-            .collect();
         Self {
-            slots,
+            slots: vaults.into_iter().map(Slot::new).collect(),
             active: None,
         }
+    }
+
+    /// The list as `config.toml` holds it.
+    pub fn vaults(&self) -> Vec<VaultConfig> {
+        let vaults = self.slots.iter().map(|slot| VaultConfig {
+            name: slot.name.clone(),
+            path: slot.path.clone(),
+        });
+        vaults.collect()
+    }
+
+    /// Why a folder can't be added to the rail, in words for the user; `None` if it can.
+    pub fn refuse_folder(&self, path: &Path) -> Option<String> {
+        let folder = folder_name(path);
+        if folder.is_empty() {
+            return Some("A whole drive can't be a vault. Pick its folder.".to_owned());
+        }
+        if !path.join(".obsidian").is_dir() {
+            return Some(format!(
+                "{folder} isn't an Obsidian vault: it has no .obsidian folder."
+            ));
+        }
+        // Obsidian names a vault's windows after its folder, so two with one folder name would
+        // look the same. The link that opens a vault uses that name too.
+        let same = self
+            .slots
+            .iter()
+            .find(|slot| same_name(&slot.folder, &folder))?;
+        if same.path.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase() {
+            Some(format!(
+                "{folder} is already in the rail, as {}.",
+                same.name
+            ))
+        } else {
+            Some(format!(
+                "{} already has a folder called {folder}. Vault Rail can't tell two apart.",
+                same.name
+            ))
+        }
+    }
+
+    /// Why a vault can't have this display name; `except` is the vault being renamed.
+    pub fn refuse_name(&self, name: &str, except: Option<usize>) -> Option<String> {
+        if name.trim().is_empty() {
+            return Some("A vault needs a name.".to_owned());
+        }
+        let others = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != except);
+        others
+            .map(|(_, slot)| slot)
+            .find(|slot| same_name(&slot.name, name))
+            .map(|slot| format!("Another vault is already called {}.", slot.name))
     }
 
     pub fn status(&self, index: usize) -> Status {
@@ -121,6 +179,14 @@ impl Rail {
             .filter(|(_, slot)| title_names_vault(title, name_of(slot)))
             .max_by_key(|(_, slot)| name_of(slot).len())
             .map(|(index, _)| index)
+    }
+}
+
+/// The last part of a path; empty for a drive such as `D:\`.
+fn folder_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(folder) => folder.to_string_lossy().into_owned(),
+        None => String::new(),
     }
 }
 
@@ -249,6 +315,58 @@ mod tests {
         let open = [window(7, true), window(1, false), window(8, true)];
         assert_eq!(rail.update(&open), [0]);
         assert_eq!(rail.slots[0].window, Some(WindowId(1)));
+    }
+
+    #[test]
+    fn a_new_folder_must_be_a_vault_that_is_not_listed_yet() {
+        let root = std::env::temp_dir().join(format!("vault-rail-test-{}-add", std::process::id()));
+        for folder in [
+            "Books/.obsidian",
+            "Other/Books/.obsidian",
+            "Plain",
+            "New/.obsidian",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let rail = Rail::new(vec![VaultConfig {
+            name: "My books".to_owned(),
+            path: root.join("Books"),
+        }]);
+
+        assert_eq!(rail.refuse_folder(&root.join("New")), None);
+        let refusals = [
+            (root.join("Plain"), "it has no .obsidian folder"),
+            (root.join("books"), "already in the rail, as My books"),
+            (root.join("Other").join("Books"), "can't tell two apart"),
+            (root.join("Missing"), "it has no .obsidian folder"),
+            (PathBuf::from(r"D:\"), "A whole drive"),
+        ];
+        for (path, words) in refusals {
+            let refusal = rail.refuse_folder(&path).unwrap_or_default();
+            assert!(refusal.contains(words), "{}: {refusal:?}", path.display());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_must_be_unique_and_not_blank() {
+        let rail = rail(&[("Claude", "Claude"), ("Books", "Obsidian_Books")]);
+        assert_eq!(rail.refuse_name("Reading", None), None);
+        assert_eq!(rail.refuse_name(" books ", Some(1)), None, "its own name");
+        assert!(rail.refuse_name("BOOKS", Some(0)).is_some());
+        assert!(rail.refuse_name("  ", None).is_some());
+        let saved: Vec<_> = rail
+            .vaults()
+            .into_iter()
+            .map(|v| (v.name, v.path))
+            .collect();
+        assert_eq!(
+            saved[1],
+            (
+                "Books".to_owned(),
+                Path::new("vaults").join("Obsidian_Books")
+            )
+        );
     }
 
     #[test]
