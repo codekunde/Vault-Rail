@@ -108,6 +108,12 @@ pub struct Original {
     pub maximised: bool,
     /// Left, top, right and bottom when not maximised.
     pub place: [i32; 4],
+    /// How Windows 11 draws the window: what is behind it, and how round its corners are. `None`
+    /// where Windows has no such setting.
+    #[serde(default)]
+    pub backdrop: Option<u32>,
+    #[serde(default)]
+    pub corners: Option<u32>,
 }
 
 /// Cuts ` - Obsidian 1.15.1` off a window title, or gives `None` if the title doesn't end that way.

@@ -88,6 +88,8 @@ mod tests {
                 style: 0x16CF_0000,
                 maximised,
                 place: [-1920, 360, 100, 900],
+                backdrop: None, // as on Windows 10
+                corners: maximised.then_some(2),
             };
             (WindowId(id), original)
         };

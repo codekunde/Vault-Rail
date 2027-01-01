@@ -17,6 +17,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DWMSBT_AUTO, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, GDI_REGION_TYPE, GetWindowRgnBox, RGN_ERROR,
     SetWindowRgn,
@@ -242,6 +247,8 @@ impl WindowBackend for WindowsBackend {
         });
         set_window_icons(host);
         remove_title_bar(host);
+        // Square, because the vault's square corners would stick out of round ones.
+        set_look(host, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
         // Our window's edge must fade when the user goes from the vault to another program. Windows
         // tells the vault about that, not us.
         let event = (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
@@ -256,6 +263,8 @@ impl WindowBackend for WindowsBackend {
             style: style(hwnd),
             maximised,
             place: [place.left, place.top, place.right, place.bottom],
+            backdrop: look(hwnd, DWMWA_SYSTEMBACKDROP_TYPE),
+            corners: look(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE),
         })
     }
 
@@ -325,6 +334,7 @@ impl WindowBackend for WindowsBackend {
                 let rect = grow(space, insets);
                 place(vault, rect, false)?;
                 clip_border(vault, rect, insets);
+                flatten(vault);
                 show(vault, SW_SHOWNA);
             }
             shown.hooks = watch_moves(vault, shown.hooks);
@@ -690,6 +700,27 @@ fn unclip(vault: HWND) {
     unsafe { SetWindowRgn(vault, None, true) };
 }
 
+/// Takes away what Windows 11 draws around a vault even where `clip_border` cut it off: Obsidian's
+/// backdrop fills the border, and round corners bring an outline and a shadow.
+fn flatten(vault: HWND) {
+    set_look(vault, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
+    set_look(vault, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+}
+
+/// One of Windows 11's settings for how a window is drawn, or `None` on Windows 10.
+fn look(hwnd: HWND, setting: DWMWINDOWATTRIBUTE) -> Option<u32> {
+    let mut value = 0u32;
+    // SAFETY: both settings used here are four bytes, and `value` is valid to write to.
+    unsafe { DwmGetWindowAttribute(hwnd, setting, (&raw mut value).cast(), 4) }.ok()?;
+    Some(value)
+}
+
+fn set_look(hwnd: HWND, setting: DWMWINDOWATTRIBUTE, value: i32) {
+    // Windows 10 doesn't know these settings and refuses them; it doesn't draw these things either.
+    // SAFETY: both settings used here are four bytes, only read during the call.
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, setting, (&raw const value).cast(), 4) };
+}
+
 /// The part of our window beside the rail, in real screen pixels. `None` while minimised.
 fn vault_space(host: HWND, rail_width: f32) -> Option<RECT> {
     if is_minimised(host) {
@@ -868,6 +899,10 @@ fn has_frame(hwnd: HWND) -> bool {
 fn give_back(hwnd: HWND, original: &Original) {
     show(hwnd, SW_HIDE);
     unclip(hwnd);
+    let backdrop = original.backdrop.unwrap_or(DWMSBT_AUTO.0 as u32);
+    set_look(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop as i32);
+    let corners = original.corners.unwrap_or(DWMWCP_DEFAULT.0 as u32);
+    set_look(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corners as i32);
     set_owner(hwnd, HWND::default());
     let state = WS_VISIBLE.0 | WS_MAXIMIZE.0 | WS_MINIMIZE.0;
     set_style(hwnd, original.style & !state);

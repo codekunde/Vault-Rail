@@ -36,6 +36,7 @@ Vaults you haven't added are left alone, even while they are open. If Vault Rail
 
 - Keep Obsidian's "Window frame style" (Settings > Appearance > Advanced) on its default. With "Native frame", Obsidian has no window buttons of its own, so you see none while a vault is open.
 - To fill the screen by dragging to its top edge, drag the name "Vault Rail". Dragging a vault's own top bar only moves the window.
+- On Windows 11 the window has square corners, so that it and the vault beside the rail fit together.
 - Alt+F4 inside a vault closes that vault, not Vault Rail.
 - Starting Vault Rail a second time does nothing; it doesn't bring the first window to the front.
 - After you cancel the folder picker, the first click can be lost if the mouse hasn't moved.
