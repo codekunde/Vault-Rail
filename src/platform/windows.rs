@@ -41,18 +41,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
     GA_ROOTOWNER, GW_OWNER, GWL_STYLE, GWLP_HWNDPARENT, GetAncestor, GetClientRect,
     GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LR_DEFAULTCOLOR, LoadImageW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SHOW_WINDOW_CMD,
-    SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    ShowWindowAsync, WA_ACTIVE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_SETICON, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCLIENT, HTTOP,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, LR_DEFAULTCOLOR, LoadImageW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+    SHOW_WINDOW_CMD, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYCAPTION, SM_CYSIZEFRAME,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WA_ACTIVE,
+    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETICON,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_MAXIMIZE,
+    WS_MINIMIZE, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Owned, PCWSTR, PWSTR, w};
 
@@ -211,7 +212,8 @@ impl WindowBackend for WindowsBackend {
             ..Shown::default()
         });
         set_window_icons(host);
-        // Our title bar must fade when the user goes from the vault to another program. Windows
+        remove_title_bar(host);
+        // Our window's edge must fade when the user goes from the vault to another program. Windows
         // tells the vault about that, not us.
         let event = (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
         hook_events(event, 0, on_foreground_change);
@@ -407,8 +409,47 @@ extern "system" fn host_proc(
     // SAFETY: passes the message on, as every subclass callback must.
     let pass_on = |wparam| unsafe { DefSubclassProc(host, message, wparam, lparam) };
     match message {
-        // "Draw the title bar as inactive." Not while the focus is in a vault that is part of us.
+        // "Draw the frame as inactive." Not while the focus is in a vault that is part of us.
         WM_NCACTIVATE if is_part_of(foreground(), host) => pass_on(WPARAM(1)),
+        // "How much of the window is frame?" Windows' own answer, but without the title bar.
+        WM_NCCALCSIZE if !is_minimised(host) => {
+            let rect = lparam.0 as *mut RECT;
+            // SAFETY: with this message `lparam` points to the window's place, alone or as the first
+            // field of a larger struct. Windows replaces it with the place of what is inside.
+            let window = unsafe { *rect };
+            let result = pass_on(wparam);
+            // SAFETY: as above; the message is still being handled.
+            let inside = unsafe { &mut *rect };
+            // A maximised window reaches past the screen by the width of its edges, also at the top.
+            let hidden = if is_maximised(host) {
+                inside.left - window.left
+            } else {
+                0
+            };
+            inside.top = window.top + hidden;
+            result
+        }
+        // "What is the mouse on?" The top edge went with the title bar, so name it here. Over the
+        // vault, Obsidian's own top edge does this.
+        WM_NCHITTEST => {
+            let hit = pass_on(wparam);
+            let y = i32::from((lparam.0 >> 16) as i16);
+            let edge = window_rect(host).top + border_insets(host).left;
+            if hit.0 == HTCLIENT as isize && y < edge && !is_maximised(host) {
+                return LRESULT(HTTOP as isize);
+            }
+            hit
+        }
+        // Another scale, for example on another screen. winit sizes the window as if it had a title
+        // bar, so it would get taller each time.
+        WM_DPICHANGED => {
+            let before = window_rect(host);
+            let result = pass_on(wparam);
+            if window_rect(host) != before {
+                take_title_height(host);
+            }
+            result
+        }
         // The user came back with Alt-Tab or the taskbar, not with a click on something here.
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_ACTIVE => {
             post(host, WM_FOCUS_VAULT);
@@ -442,6 +483,55 @@ extern "system" fn host_proc(
         }
         _ => pass_on(wparam),
     }
+}
+
+/// Takes Windows' title bar off our window; `host_proc` keeps it off. The window keeps the style of
+/// one with a title bar, so edges, snapping, animations and the taskbar work as before.
+fn remove_title_bar(host: HWND) {
+    set_style(host, style(host)); // makes Windows ask again how much of the window is frame
+    take_title_height(host);
+}
+
+/// Makes our window as much shorter as its title bar would be. winit adds that height whenever it
+/// sizes the window, and eframe saves the size of what is inside, so without this the window would
+/// be taller at every start.
+fn take_title_height(host: HWND) {
+    // SAFETY: takes any handle; the others are plain queries.
+    let title = unsafe {
+        let dpi = GetDpiForWindow(host);
+        [SM_CYCAPTION, SM_CYSIZEFRAME, SM_CXPADDEDBORDER]
+            .map(|part| GetSystemMetricsForDpi(part, dpi))
+            .iter()
+            .sum::<i32>()
+    };
+    if is_maximised(host) {
+        // It fills the screen now; what is too tall is the size it goes back to.
+        if let Err(error) = shorten_normal_place(host, title) {
+            tracing::warn!("the restored window keeps the height of a title bar: {error}");
+        }
+        return;
+    }
+    let mut rect = window_rect(host);
+    rect.bottom -= title;
+    if let Err(error) = place(host, rect, false) {
+        tracing::warn!("the window keeps the height of a title bar: {error:#}");
+    }
+}
+
+/// Changes the height a maximised window goes back to when it is restored.
+fn shorten_normal_place(host: HWND, height: i32) -> windows::core::Result<()> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement` is valid to write to and carries its own size, as Windows asks.
+    unsafe { GetWindowPlacement(host, &raw mut placement)? };
+    placement.rcNormalPosition.bottom -= height;
+    if !is_visible(host) {
+        placement.showCmd = SW_HIDE.0 as u32; // eframe shows it once the first frame is drawn
+    }
+    // SAFETY: `placement` is complete and only read during the call.
+    unsafe { SetWindowPlacement(host, &raw const placement) }
 }
 
 /// Puts the vault on show back in its space, without waiting for Obsidian.
@@ -1121,4 +1211,90 @@ fn process_id(hwnd: HWND) -> u32 {
     // SAFETY: `id` is valid to write to for the length of the call.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut id)) };
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HTBOTTOM, HTLEFT, HTRIGHT, WINDOW_EX_STYLE,
+        WS_OVERLAPPEDWINDOW,
+    };
+
+    /// A real window with a title bar, never shown.
+    fn hidden_window() -> HWND {
+        let class = w!("#32770"); // Windows' own dialog class: plain default behaviour
+        // SAFETY: a class Windows always has; no data is passed.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Vault Rail test"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                900,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    fn client(hwnd: HWND) -> (i32, i32) {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is valid to write to.
+        unsafe { GetClientRect(hwnd, &raw mut rect) }.unwrap();
+        (rect.right, rect.bottom)
+    }
+
+    /// What Windows thinks is at a point, counted from the window's corner.
+    fn hit(hwnd: HWND, x: i32, y: i32) -> u32 {
+        let window = window_rect(hwnd);
+        let (x, y) = (window.left + x, window.top + y);
+        let point = LPARAM(((y << 16) | (x & 0xFFFF)) as isize);
+        // SAFETY: a message without pointers.
+        unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)) }.0 as u32
+    }
+
+    #[test]
+    fn the_title_bar_goes_and_the_edges_stay() {
+        let host = hidden_window();
+        let inside = client(host);
+        let frame = border_insets(host);
+        assert!(frame.top > frame.left, "it starts with a title bar");
+
+        WindowsBackend
+            .prepare_host(WindowId(host.0 as isize), 208.0)
+            .unwrap();
+
+        let now = border_insets(host);
+        assert_eq!(now, RECT { top: 0, ..frame }, "only the title bar went");
+        assert_eq!(client(host), inside, "the same room inside");
+
+        let window = window_rect(host);
+        let (right, bottom) = (window.right - window.left, window.bottom - window.top);
+        assert_eq!(hit(host, 100, 1), HTTOP);
+        assert_eq!(hit(host, 100, now.left), HTCLIENT);
+        assert_eq!(hit(host, 1, 200), HTLEFT);
+        assert_eq!(hit(host, right - 2, 200), HTRIGHT);
+        assert_eq!(hit(host, 100, bottom - 2), HTBOTTOM);
+
+        // The vault gets everything beside the rail, up to the top.
+        let space = vault_space(host, 208.0).unwrap();
+        assert_eq!(space.top, window.top);
+        assert_eq!(space.bottom, window.bottom - now.bottom);
+
+        // Maximised, the window reaches past the screen by its edges, and nothing may be lost.
+        set_style(host, style(host) | WS_MAXIMIZE.0);
+        assert_eq!(border_insets(host).top, now.left);
+        assert_eq!(hit(host, 100, now.left + 1), HTCLIENT, "no top edge");
+
+        SHOWN.set(Shown::default());
+        // SAFETY: our own window, not used after this.
+        unsafe { DestroyWindow(host) }.unwrap();
+    }
 }

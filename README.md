@@ -18,8 +18,13 @@ Windows 10 and 11. Vault Rail is not made by or affiliated with Obsidian.
 - **Closing Vault Rail closes the vaults in the rail.** If Vault Rail ever crashes, the next start
   attaches them again, so none stays hidden or without its frame.
 
-Tip: in Obsidian, Settings > Appearance > Advanced > Window frame style > **Native frame** (then
-Relaunch) hides Obsidian's own window buttons inside the rail's window. It works without it too.
+- **Move the window** by the name "Vault Rail" at the top of the rail; double-click it to maximise.
+  There is no separate title bar: Obsidian's own minimise and maximise buttons act on the whole
+  window, and its close button closes only that vault.
+- **Right-click the name** for Add vault, Open config folder and **Exit**.
+
+Keep Obsidian's Window frame style (Settings > Appearance > Advanced) on its default. With **Native
+frame** Obsidian has no buttons of its own, so none show while a vault is on show.
 
 ## Files
 
@@ -31,6 +36,8 @@ empty.
 
 ## Known limits
 
+- Dragging the window by a vault's own top bar moves it, but doesn't maximise it at the top of the
+  screen; dragging it by the name "Vault Rail" does.
 - Win+Up inside a vault maximises Vault Rail; Alt+F4 inside a vault closes that vault, not the app.
 - Starting Vault Rail a second time does nothing (it doesn't bring the first window to the front).
 - Right after the folder picker is cancelled, a click without moving the mouse can be lost.

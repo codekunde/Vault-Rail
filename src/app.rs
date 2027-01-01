@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Key,
     Layout, Margin, Popup, Rect, RectAlign, Response, RichText, Role, Sense, SetOpenCommand,
-    Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, pos2, text::CCursorRange, vec2,
+    Stroke, StrokeKind, TextWrapMode, Ui, ViewportCommand, WidgetInfo, WidgetText, pos2,
+    text::CCursorRange, vec2,
 };
 
 use crate::config::{self, Config, RailConfig, VaultConfig};
@@ -56,6 +57,11 @@ const SLOT_GAP: f32 = 6.0;
 const ACTIVE_BAR_WIDTH: f32 = 3.0;
 /// The spec's smallest height for anything to click.
 const BUTTON_HEIGHT: f32 = 44.0;
+
+/// How wide Windows makes minimise, maximise and close.
+const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+/// Windows' own colour for close under the mouse.
+const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 
 const SEMIBOLD: &str = "semibold";
 
@@ -668,9 +674,10 @@ impl VaultRailApp {
         // it: its menu is only for the mouse, and the vaults' menus have the same items.
         let id = ui.scope_id().with("rail");
         let background = ui.interact(ui.max_rect(), id, Sense::CLICK);
-        let mut actions: Vec<Action> = self.rail_menu(&background).into_iter().collect();
+        let name = header(ui);
+        let title = title_area(ui, name);
+        let mut actions: Vec<Action> = self.rail_menu(&(background | title)).into_iter().collect();
 
-        header(ui);
         if let Some(notice) = &self.notice {
             ui.label(RichText::new(notice).size(13.0).color(TEXT));
         }
@@ -702,7 +709,7 @@ impl VaultRailApp {
         actions
     }
 
-    /// The menu of the rail itself, from a right-click beside the vaults.
+    /// The menu of the rail itself, from a right-click on its name or beside the vaults.
     fn rail_menu(&mut self, background: &Response) -> Option<Action> {
         if background.secondary_clicked()
             && let Some(at) = background.interact_pointer_pos()
@@ -719,7 +726,14 @@ impl VaultRailApp {
             if menu_item(ui, "Add vault…", true) {
                 return Some(Action::AddVault);
             }
-            menu_item(ui, "Open config folder", true).then_some(Action::OpenConfigFolder)
+            if menu_item(ui, "Open config folder", true) {
+                return Some(Action::OpenConfigFolder);
+            }
+            ui.separator();
+            if menu_item(ui, "Exit", true) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
+            None
         })
     }
 
@@ -728,6 +742,7 @@ impl VaultRailApp {
         if self.rail.active.is_some() {
             return None;
         }
+        window_buttons(ui);
         if let Some(page) = self.page {
             let slot = &self.rail.slots[page.vault];
             return question_page(ui, page, &slot.name, slot.window.is_some());
@@ -994,10 +1009,11 @@ fn card_button(ui: &mut Ui, text: RichText, fills: [Color32; 2], border: Stroke)
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// The two-panel icon and "Vaults".
-fn header(ui: &mut Ui) {
+/// The two-panel icon and the app's name. Returns the top of the rail down to below the name, which
+/// moves the window.
+fn header(ui: &mut Ui) -> Rect {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Vaults"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Vault Rail"));
 
     // The mockup's icon: two outlines in a 24 x 24 grid, drawn 22 px wide.
     let icon = rect.left_top() + vec2(8.0, 4.0);
@@ -1011,10 +1027,101 @@ fn header(ui: &mut Ui) {
     ui.painter().text(
         icon + vec2(32.0, 11.0),
         Align2::LEFT_CENTER,
-        "Vaults",
+        "Vault Rail",
         semibold(15.0),
         TEXT,
     );
+    let rail = ui.max_rect().x_range().expand(12.0);
+    Rect::from_x_y_ranges(rail, 0.0..=rect.bottom())
+}
+
+/// Makes `rect` work like Windows' title bar: drag to move the window, double-click to maximise.
+/// Once a drag starts, Windows does the moving, so snapping to the screen's edges works too.
+fn title_area(ui: &Ui, rect: Rect) -> Response {
+    let id = ui.scope_id().with("title");
+    let response = ui.interact(rect, id, Sense::CLICK | Sense::DRAG);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if response.double_clicked() {
+        toggle_maximised(ui);
+    }
+    response
+}
+
+fn toggle_maximised(ui: &Ui) {
+    let maximised = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+    ui.ctx()
+        .send_viewport_cmd(ViewportCommand::Maximized(!maximised));
+}
+
+/// Minimise, maximise and close, where Obsidian has its own. Drawn only while no vault is on show:
+/// a vault brings its own buttons, and covers these. Tab skips them, as it does in Windows.
+fn window_buttons(ui: &Ui) {
+    let space = ui.max_rect();
+    let bar = space.with_max_y(space.top() + BUTTON_HEIGHT);
+    title_area(ui, bar);
+    let maximised = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+    let middle = if maximised { "Restore" } else { "Maximise" };
+    for (place, name) in ["Close", middle, "Minimise"].into_iter().enumerate() {
+        let right = bar.right() - place as f32 * WINDOW_BUTTON_WIDTH;
+        let rect = Rect::from_min_max(
+            pos2(right - WINDOW_BUTTON_WIDTH, bar.top()),
+            pos2(right, bar.bottom()),
+        );
+        let response = ui.interact(rect, ui.scope_id().with(("button", place)), Sense::CLICK);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+
+        let mut color = MUTED_TEXT;
+        if response.hovered() {
+            let fill = if place == 0 {
+                CLOSE_HOVER
+            } else {
+                CANCEL_HOVER
+            };
+            ui.painter().rect_filled(rect, 0.0, fill);
+            color = Color32::WHITE;
+        }
+        let line = Stroke::new(1.0, color);
+        let icon = Rect::from_center_size(rect.center(), vec2(10.0, 10.0));
+        let painter = ui.painter();
+        match place {
+            0 => {
+                painter.line_segment([icon.left_top(), icon.right_bottom()], line);
+                painter.line_segment([icon.right_top(), icon.left_bottom()], line);
+            }
+            1 if maximised => {
+                // Two windows, the back one half hidden.
+                let front = icon
+                    .with_min_y(icon.top() + 2.0)
+                    .with_max_x(icon.right() - 2.0);
+                painter.rect_stroke(front, 0.0, line, StrokeKind::Inside);
+                painter.line(
+                    vec![
+                        pos2(icon.left() + 2.5, icon.top() + 2.0),
+                        pos2(icon.left() + 2.5, icon.top() + 0.5),
+                        pos2(icon.right() - 0.5, icon.top() + 0.5),
+                        pos2(icon.right() - 0.5, icon.bottom() - 2.5),
+                        pos2(icon.right() - 2.0, icon.bottom() - 2.5),
+                    ],
+                    line,
+                );
+            }
+            1 => {
+                painter.rect_stroke(icon, 0.0, line, StrokeKind::Inside);
+            }
+            _ => {
+                painter.line_segment([icon.left_center(), icon.right_center()], line);
+            }
+        }
+        if response.clicked() {
+            match place {
+                0 => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+                1 => toggle_maximised(ui),
+                _ => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+            }
+        }
+    }
 }
 
 /// One vault: status dot, name and status line.
@@ -1346,6 +1453,84 @@ mod tests {
         let menus = screen.filled(CARD_FILL); // Claude's Open card is there too now
         let menu = menus.iter().find(|menu| menu.contains(item)).unwrap();
         assert!(menu.left() >= 0.0 && menu.right() <= RAIL_EDGE, "{menu:?}");
+    }
+
+    /// What the app asked of its window in one frame.
+    fn commands(output: &FullOutput) -> Vec<ViewportCommand> {
+        let windows = output.viewport_output.values();
+        windows.flat_map(|window| window.commands.clone()).collect()
+    }
+
+    fn left_button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_name_works_like_a_title_bar() {
+        let mut screen = Screen::new("title", &["Claude"]);
+        let name = screen.find("Vault Rail").unwrap();
+
+        // At the very top and beside the text too, not only on it.
+        for pos in [name, pos2(2.0, 1.0), pos2(200.0, 20.0)] {
+            screen.frame(vec![Event::PointerMoved(pos)]);
+            screen.frame(vec![left_button(pos, true)]);
+            let to = pos + vec2(30.0, 10.0);
+            let output = screen.frame(vec![Event::PointerMoved(to)]);
+            assert_eq!(commands(&output), [ViewportCommand::StartDrag], "{pos:?}");
+            screen.frame(vec![left_button(to, false)]);
+        }
+
+        let mut screen = Screen::new("double click", &["Claude"]);
+        screen.frame(vec![Event::PointerMoved(name)]);
+        let mut asked = Vec::new();
+        for pressed in [true, false, true, false] {
+            asked.extend(commands(&screen.frame(vec![left_button(name, pressed)])));
+        }
+        assert_eq!(asked, [ViewportCommand::Maximized(true)]);
+    }
+
+    #[test]
+    fn exit_is_in_the_menu_of_the_name_and_stays_inside_the_rail() {
+        let mut screen = Screen::new("exit", &["Claude"]);
+        screen.right_click("Vault Rail");
+        let exit = screen.find("Exit").unwrap();
+        assert!(screen.find("Open config folder").is_some());
+        let menu = screen.filled(CARD_FILL)[0];
+        assert!(menu.left() >= 0.0 && menu.right() <= RAIL_EDGE, "{menu:?}");
+
+        screen.frame(vec![Event::PointerMoved(exit)]);
+        let mut asked = commands(&screen.frame(vec![left_button(exit, true)]));
+        asked.extend(commands(&screen.frame(vec![left_button(exit, false)])));
+        assert_eq!(asked, [ViewportCommand::Close]);
+        assert!(screen.find("Exit").is_none(), "the menu closes");
+    }
+
+    #[test]
+    fn the_window_has_its_own_buttons_only_while_no_vault_is_on_show() {
+        for (x, command) in [
+            (1257.0, ViewportCommand::Close),
+            (1211.0, ViewportCommand::Maximized(true)),
+            (1165.0, ViewportCommand::Minimized(true)),
+        ] {
+            for on_show in [None, Some(0)] {
+                let mut screen = Screen::new("buttons", &["Claude"]);
+                screen.app.rail.active = on_show;
+                let pos = pos2(x, 22.0);
+                screen.frame(vec![Event::PointerMoved(pos)]);
+                let mut asked = commands(&screen.frame(vec![left_button(pos, true)]));
+                asked.extend(commands(&screen.frame(vec![left_button(pos, false)])));
+                let wanted: &[_] = match on_show {
+                    None => std::slice::from_ref(&command),
+                    Some(_) => &[],
+                };
+                assert_eq!(asked, wanted, "vault on show: {on_show:?}");
+            }
+        }
     }
 
     #[test]
