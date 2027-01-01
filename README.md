@@ -1,68 +1,67 @@
-# Vault Rail
+# <img src="docs/icon.png" width="36" alt=""> Vault Rail
 
-Your Obsidian vaults in one window. A rail on the left lists the vaults you choose; the one you pick
-fills the rest of the window. It is the real Obsidian window, attached so that it moves, resizes,
-minimises and maximises with Vault Rail, with one taskbar button and one Alt-Tab entry for all of them.
+Your Obsidian vaults in one window. A rail on the left lists the vaults you choose, and the one you pick fills the rest of the window.
 
-Windows 10 and 11. Vault Rail is not made by or affiliated with Obsidian.
+![Vault Rail with five vaults in the rail and the vault Garden Journal open beside it](docs/vault-rail.png)
 
-## Using it
+- **The real Obsidian.** Vault Rail attaches Obsidian's own window, so your plugins, themes and shortcuts work as always.
+- **One window for all of them.** The vaults move, resize, minimise and maximise with Vault Rail, and share one taskbar button and one Alt-Tab entry.
+- **See what is running.** A green dot means the vault is open. A grey ring means it isn't, and a click offers to open it.
+- **Your files stay yours.** Vault Rail never changes what is in a vault, and has no code that connects to the internet.
 
-- **Add vault** (bottom of the rail) and pick a vault's folder: one with an `.obsidian` folder in it.
-- **Click a vault** to show it. A green dot means it is running; a grey ring means it isn't, and a
-  click asks whether to open it in Obsidian, beside the rail (Enter opens, Escape goes back).
-- **Right-click a vault** (or the Menu key, or Shift+F10) to rename it, move it up or down, remove it
-  from the rail, or open the config folder. Removing a vault from the rail never closes it or touches
-  its files; an open vault becomes a window of its own again.
-- Vaults you have not added are left alone, even while they are open.
-- **Closing Vault Rail closes the vaults in the rail.** If Vault Rail ever crashes, the next start
-  attaches them again, so none stays hidden or without its frame.
+Windows 10 and 11, x64. Needs [Obsidian](https://obsidian.md). Vault Rail is not made by or affiliated with Obsidian.
 
-- **Move the window** by the name "Vault Rail" at the top of the rail; double-click it to maximise.
-  There is no separate title bar: Obsidian's own minimise and maximise buttons act on the whole
-  window, and its close button closes only that vault.
-- **Right-click the name** for Add vault, Open config folder and **Exit**.
+## Install
 
-Keep Obsidian's Window frame style (Settings > Appearance > Advanced) on its default. With **Native
-frame** Obsidian has no buttons of its own, so none show while a vault is on show.
+Two ways, the same app:
 
-## Installing
+- **Installer:** `VaultRail-<version>-setup.msi`. Installs for you only, without an administrator prompt, to `%LOCALAPPDATA%\Programs\Vault Rail`, with a Start menu entry. A newer installer replaces the installed version and closes a running Vault Rail first. Uninstall it in Settings > Apps; your vault list stays.
+- **Portable:** `VaultRail-<version>-portable.exe`. One file, nothing to install; run it from any folder.
 
-- **VaultRail-x.y.z-setup.msi** installs for your account only (no administrator), with a Start menu
-  entry. A newer one updates it in place and closes a running Vault Rail first.
-- **VaultRail-x.y.z-portable.exe** runs from anywhere without installing.
+The files aren't signed yet, so Windows SmartScreen may warn the first time: choose "More info", then "Run anyway".
 
-Both use the same files below, and uninstalling leaves those alone. Neither is signed, so Windows can
-warn before the first start.
+## Use
+
+- **Add a vault** with the button at the bottom of the rail: pick the vault's folder, the one with an `.obsidian` folder in it.
+- **Show a vault** by clicking it. If it isn't running, Enter opens it and Escape goes back.
+- **Rename, move or remove a vault** with a right-click on it, the Menu key or Shift+F10. Removing it from the rail never closes it or touches its files; an open vault becomes a window of its own again.
+- **Move the window** by the name "Vault Rail" at the top of the rail, or by the vault's own top bar. Double-click the name to maximise.
+- **Exit** with a right-click on the name. This closes the vaults in the rail too.
+
+There is no separate title bar. Obsidian's own minimise and maximise buttons act on the whole window, and its close button closes only that vault.
+
+Vaults you haven't added are left alone, even while they are open. If Vault Rail ever crashes, the next start attaches your vaults again, so none stays hidden or without its frame.
+
+## Good to know
+
+- Keep Obsidian's "Window frame style" (Settings > Appearance > Advanced) on its default. With "Native frame", Obsidian has no window buttons of its own, so you see none while a vault is open.
+- To fill the screen by dragging to its top edge, drag the name "Vault Rail". Dragging a vault's own top bar only moves the window.
+- Alt+F4 inside a vault closes that vault, not Vault Rail.
+- Starting Vault Rail a second time does nothing; it doesn't bring the first window to the front.
+- After you cancel the folder picker, the first click can be lost if the mouse hasn't moved.
+- Display scaling of 125% and 150% hasn't been checked yet.
 
 ## Files
 
-`%APPDATA%\VaultRail` holds `config.toml` (the vaults in the rail), the log of this run and the one
-before (`vault-rail.log`, `vault-rail.old.log`) and `window.ron` (the window's size and place).
-Vault Rail rewrites `config.toml` on every change, so edit it by hand only while the app is closed;
-comments in it are not kept. A file it can't read is renamed to `config.toml.bad` and the rail starts
-empty.
+Everything is in `%APPDATA%\VaultRail`. Right-click the name and choose "Open config folder" to get there.
 
-## Known limits
+| File | What it holds |
+|---|---|
+| `config.toml` | The vaults in the rail |
+| `window.ron` | The window's size and place |
+| `vault-rail.log`, `vault-rail.old.log` | The log of this run and the one before |
 
-- Dragging the window by a vault's own top bar moves it, but doesn't maximise it at the top of the
-  screen; dragging it by the name "Vault Rail" does.
-- Win+Up inside a vault maximises Vault Rail; Alt+F4 inside a vault closes that vault, not the app.
-- Starting Vault Rail a second time does nothing (it doesn't bring the first window to the front).
-- Right after the folder picker is cancelled, a click without moving the mouse can be lost.
-- Not yet checked at 125% and 150% display scaling.
+Edit `config.toml` only while Vault Rail is closed: it is rewritten on every change, and comments aren't kept. A file that can't be read is renamed to `config.toml.bad`, and the rail starts empty.
 
-## Building
+## Build
 
-Rust (stable) and the Windows SDK (`rc.exe`, for the icon).
+You need Rust (stable) and the Windows SDK, and the .NET SDK for the installer.
 
 ```powershell
-cargo build --release          # target\release\vault-rail.exe
 cargo test
-.\tools\Build-Release.ps1      # tests, then the portable exe and the MSI in dist\ (needs the .NET SDK)
-python assets/make_icon.py     # only after changing the icon's drawing
+cargo build --release          # target\release\vault-rail.exe
+.\tools\Build-Release.ps1      # tests, then the installer and the portable exe in dist\
+python assets\make_icon.py     # only after changing the icon's drawing
 ```
 
-`vault-rail.exe --config <file>` uses another config file; its log and window place go beside it.
-
-The design and its reasons are in `Vault Rail build spec.md`.
+`vault-rail.exe --config <file>` uses another config file, with its log and window place beside it.
