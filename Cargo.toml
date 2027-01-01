@@ -3,7 +3,8 @@ name = "vault-rail"
 version = "0.1.0"
 edition = "2024"
 description = "Your Obsidian vaults in one window."
-# The licence is still open, so block an accidental `cargo publish`.
+license = "MIT"
+# An app, not a library: block an accidental `cargo publish`.
 publish = false
 
 [dependencies]

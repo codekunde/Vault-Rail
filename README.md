@@ -39,7 +39,7 @@ Vaults you haven't added are left alone, even while they are open. If Vault Rail
 - Alt+F4 inside a vault closes that vault, not Vault Rail.
 - Starting Vault Rail a second time does nothing; it doesn't bring the first window to the front.
 - After you cancel the folder picker, the first click can be lost if the mouse hasn't moved.
-- Display scaling of 125% and 150% hasn't been checked yet.
+- Display scaling is checked at 100% and 125%.
 
 ## Files
 
@@ -65,3 +65,7 @@ python assets\make_icon.py     # only after changing the icon's drawing
 ```
 
 `vault-rail.exe --config <file>` uses another config file, with its log and window place beside it.
+
+## Licence
+
+[MIT](LICENSE)
