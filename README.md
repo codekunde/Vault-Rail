@@ -26,6 +26,15 @@ Windows 10 and 11. Vault Rail is not made by or affiliated with Obsidian.
 Keep Obsidian's Window frame style (Settings > Appearance > Advanced) on its default. With **Native
 frame** Obsidian has no buttons of its own, so none show while a vault is on show.
 
+## Installing
+
+- **VaultRail-x.y.z-setup.msi** installs for your account only (no administrator), with a Start menu
+  entry. A newer one updates it in place and closes a running Vault Rail first.
+- **VaultRail-x.y.z-portable.exe** runs from anywhere without installing.
+
+Both use the same files below, and uninstalling leaves those alone. Neither is signed, so Windows can
+warn before the first start.
+
 ## Files
 
 `%APPDATA%\VaultRail` holds `config.toml` (the vaults in the rail), the log of this run and the one
@@ -50,6 +59,7 @@ Rust (stable) and the Windows SDK (`rc.exe`, for the icon).
 ```powershell
 cargo build --release          # target\release\vault-rail.exe
 cargo test
+.\tools\Build-Release.ps1      # tests, then the portable exe and the MSI in dist\ (needs the .NET SDK)
 python assets/make_icon.py     # only after changing the icon's drawing
 ```
 

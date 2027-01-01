@@ -1,0 +1,4 @@
+# Link the C runtime into the exe, so vault-rail.exe runs on a PC without the
+# Visual C++ redistributable (the portable build is one file).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

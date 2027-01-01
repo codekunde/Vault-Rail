@@ -3,7 +3,7 @@
 //! This file starts the log, the config and the window; the UI is in `app.rs`.
 //!
 //! `--config <file>` uses another config file, for tests. The log and the window's place are
-//! written beside the config.
+//! written beside the config. `--quit` closes a running copy of the same exe, for the installer.
 
 // Release builds have no console window; debug builds keep it so messages are visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -20,10 +20,21 @@ use std::sync::Mutex;
 
 use anyhow::{Context, anyhow};
 use eframe::egui;
+use platform::WindowBackend;
 use tracing::Level;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
+/// The window's title. `--quit` finds a running copy by it.
+pub const APP_NAME: &str = "Vault Rail";
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--quit")
+    {
+        let closed = platform::Backend.quit_running_copy();
+        std::process::exit(if closed { 0 } else { 1 });
+    }
     let config_path = config_path()?;
     let folder = config_path
         .parent()
@@ -37,7 +48,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("started with {} vault(s)", config.vaults.len());
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Vault Rail")
+        .with_title(APP_NAME)
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([config.rail.width + 480.0, 400.0])
         // An empty icon tells eframe to set none (it would use egui's logo). The window gets the
@@ -58,7 +69,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     eframe::run_native(
-        "Vault Rail",
+        APP_NAME,
         options,
         Box::new(|cc| {
             let app = app::VaultRailApp::new(cc, config, config_path, notice, session)?;

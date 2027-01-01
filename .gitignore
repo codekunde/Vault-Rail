@@ -1,5 +1,8 @@
 /target/
 /reference/
+/dist/
+/installer/bin/
+/installer/obj/
 *.log
 CLAUDE.md
 .claude/

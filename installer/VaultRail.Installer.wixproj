@@ -1,0 +1,16 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+
+  <!--
+    Per-user MSI for Vault Rail. Build through tools\Build-Release.ps1, which builds the exe first and passes
+    Version and ExePath.
+    WiX stays on 5.0.2 (MS-RL licence, no fee or EULA), as for SimpleShot: WiX 6 and later add the
+    Open Source Maintenance Fee terms, which the owner declined on 2026-11-05.
+  -->
+  <PropertyGroup>
+    <Version Condition="'$(Version)' == ''">0.0.0</Version>
+    <OutputName>VaultRail-$(Version)-setup</OutputName>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <DefineConstants>Version=$(Version);ExePath=$(ExePath);IconPath=$(MSBuildThisFileDirectory)..\assets\vault-rail.ico</DefineConstants>
+  </PropertyGroup>
+
+</Project>

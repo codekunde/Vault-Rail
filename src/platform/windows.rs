@@ -27,7 +27,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -58,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HRESULT, HSTRING, Owned, PCWSTR, PWSTR, w};
 
 use super::{Original, VaultWindow, WindowBackend, WindowId, title_without_app, vault_link};
+use crate::APP_NAME;
 
 const OBSIDIAN_EXE: &str = "Obsidian.exe";
 
@@ -190,6 +192,33 @@ impl WindowBackend for WindowsBackend {
     fn open_folder(&self, folder: &Path) -> anyhow::Result<()> {
         shell_open(&HSTRING::from(folder))
             .with_context(|| format!("cannot open {}", folder.display()))
+    }
+
+    fn quit_running_copy(&self) -> bool {
+        let (Ok(ours), Ok(windows)) = (program_path(std::process::id()), top_level_windows())
+        else {
+            return false;
+        };
+        let mut all_closed = true;
+        for hwnd in windows {
+            let id = process_id(hwnd);
+            let is_copy = id != std::process::id()
+                && window_title(hwnd) == APP_NAME
+                && program_path(id).is_ok_and(|path| path.eq_ignore_ascii_case(&ours));
+            if is_copy {
+                // Opened before the message goes out, so that the number can't be reused meanwhile.
+                // SAFETY: asks for a new handle that only we own; `Owned` closes it.
+                let process =
+                    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id).map(|h| Owned::new(h)) };
+                post(hwnd, WM_CLOSE);
+                // The window goes at once, but the vaults get `CLOSE_TIME` after that.
+                let limit = (CLOSE_TIME * 2).as_millis() as u32;
+                // SAFETY: the handle is ours and open.
+                all_closed &= process
+                    .is_ok_and(|process| unsafe { WaitForSingleObject(*process, limit) }.0 == 0);
+            }
+        }
+        all_closed
     }
 
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId> {
@@ -1173,21 +1202,21 @@ fn window_title(hwnd: HWND) -> String {
 /// True if the window belongs to a process whose program file is `Obsidian.exe`.
 fn is_obsidian(hwnd: HWND) -> bool {
     // A process that has just ended, or that we may not query, is not a window we can manage.
-    process_path(hwnd).is_ok_and(|path| {
+    program_path(process_id(hwnd)).is_ok_and(|path| {
         Path::new(&path)
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(OBSIDIAN_EXE))
     })
 }
 
-/// Full path of the program that owns the window.
-fn process_path(hwnd: HWND) -> windows::core::Result<String> {
+/// Full path of the program with this process number.
+fn program_path(process: u32) -> windows::core::Result<String> {
     // SAFETY: asks for a new handle that only we own; `Owned` closes it when it goes out of scope.
     let process: Owned<HANDLE> = unsafe {
         Owned::new(OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION,
             false,
-            process_id(hwnd),
+            process,
         )?)
     };
 

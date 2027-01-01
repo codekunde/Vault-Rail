@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Vault Rail MSI: per-user (no admin prompt), installs to %LOCALAPPDATA%\Programs\Vault Rail with a Start menu entry.
+  A newer MSI replaces the installed one in place (MajorUpgrade); the vault list in %APPDATA%\VaultRail is never touched.
+  Before files are replaced or removed, the installed exe is run with "quit" so a running Vault Rail closes properly:
+  if Windows killed it, the vaults would stay hidden or without a frame until the next start.
+  The UpgradeCode below must never change: it is how Windows knows a newer Vault Rail MSI is the same product.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Vault Rail" Manufacturer="CodeKunde" Version="$(Version)"
+           UpgradeCode="6E0B7C52-3D1F-4C8A-9B64-5A2F17D0E3C9" Scope="perUser" Compressed="yes">
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer Vault Rail is already installed. Uninstall it first to go back to this version." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs (Settings > Apps): icon, link, no Modify or Repair button. -->
+    <Icon Id="VaultRail.ico" SourceFile="$(IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="VaultRail.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://codekunde.net" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <!--
+      %LOCALAPPDATA%\Programs\Vault Rail, named directly (ProgramFiles64Folder stays C:\Program Files for a per-user
+      package). Folders in the user profile need an HKCU key path and a RemoveFolder (ICE38/ICE64).
+    -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Vault Rail" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles">
+      <!-- Fixed GUID: a component with a file and a registry key path cannot get an automatic one. Never change it. -->
+      <Component Id="AppExe" Directory="INSTALLFOLDER" Guid="B3A9D6F4-7C25-4E1B-8F0D-91C4E6A25D78">
+        <File Id="VaultRailExe" Name="vault-rail.exe" Source="$(ExePath)" />
+        <Shortcut Id="VaultRailShortcut" Directory="ProgramMenuFolder" Name="Vault Rail"
+                  Description="Your Obsidian vaults in one window"
+                  Target="[#VaultRailExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryKey Root="HKCU" Key="Software\CodeKunde\VaultRail\Install">
+          <RegistryValue Name="Folder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="$(Version)" />
+        </RegistryKey>
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <!-- Removed only when empty, so other apps' folders under Programs are safe. -->
+        <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+
+    <!--
+      Update and uninstall: ask a running Vault Rail to close (the exe already installed; it waits up to 10 s for the
+      vaults). Before InstallValidate, where Windows checks for files in use; INSTALLFOLDER is known after CostFinalize.
+      A failure is ignored: Windows then says that the file is in use. Vault Rail is not started afterwards.
+    -->
+    <CustomAction Id="QuitRunning" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]vault-rail.exe&quot; --quit"
+                  Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="QuitRunning" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+    </InstallExecuteSequence>
+
+  </Package>
+</Wix>

@@ -41,6 +41,10 @@ pub trait WindowBackend {
     /// Opens a folder in the system's file manager.
     fn open_folder(&self, folder: &Path) -> anyhow::Result<()>;
 
+    /// Asks a copy of this same program file that is already running to close, and waits until it
+    /// has. True if none is left. For the installer, which has to replace that file.
+    fn quit_running_copy(&self) -> bool;
+
     /// The id of one of our own windows.
     fn window_id(&self, window: &impl HasWindowHandle) -> anyhow::Result<WindowId>;
 
